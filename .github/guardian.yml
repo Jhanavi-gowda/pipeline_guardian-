@@ -1,0 +1,32 @@
+name: pipeline-guardian
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  guardian:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the Guardian image
+        run: docker build -t pipeline-guardian .
+
+      - name: Run the Guardian on the app folder
+        env:
+          OPENAI_KEY: ${{ secrets.OPENAI_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+        run: |
+          # No secrets set? Run in dry-run mode so the flow still works.
+          if [ -z "$OPENAI_KEY" ]; then DRY=1; else DRY=0; fi
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e GUARDIAN_DRY_RUN=$DRY -e OPENAI_KEY -e OPENAI_BASE_URL \
+            -v "$PWD/sample_app:/work" pipeline-guardian /work --strict
+
+      - name: Save the report, audit log and fixed files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guardian-output
+          path: sample_app/_guardian_out

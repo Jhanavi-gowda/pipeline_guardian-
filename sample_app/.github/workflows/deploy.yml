@@ -1,0 +1,9 @@
+name: deploy
+on: [push]
+permissions: write-all
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@main
+      - run: docker build -t demo-app .

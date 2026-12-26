@@ -1,11 +1,13 @@
-import os, re, json, hashlib, datetime
+import ast, difflib, os, re, json, hashlib, datetime, pathlib, shutil, subprocess, sys
 from dotenv import load_dotenv
 from openai import OpenAI
 
 load_dotenv()                      # reads the .env file in this folder
 
-MODEL = "glm-4.7-flash"            # same model as completion_demo.ipynb
-DRY_RUN = os.environ.get("GUARDIAN_DRY_RUN", "0") == "1"   # 1 = test the flow without calling the model
+MODEL = os.environ.get("GUARDIAN_MODEL", "glm-4.7-flash")
+# GUARDIAN_DRY_RUN: 1 = never call the model, 0 = always call it, auto = call it only if OPENAI_KEY is set
+_dry = os.environ.get("GUARDIAN_DRY_RUN", "0").strip().lower()
+DRY_RUN = _dry == "1" or (_dry == "auto" and not os.environ.get("OPENAI_KEY"))
 
 # AUDIT TRAIL (OWASP/NIST/EU AI Act: log what every agent did). Stored as one JSON line per event.
 AUDIT = []
@@ -31,7 +33,7 @@ def call_llm(role, system_prompt, user_message, max_tokens=3000):
 def _call_llm_raw(role, system_prompt, user_message, max_tokens=3000):
     """Send one message to the model and return its text reply."""
     if DRY_RUN:
-        return DRY_REPLIES[role]()
+        return DRY_REPLIES[role](user_message)
     resp = get_client().chat.completions.create(
         model=MODEL,
         messages=[
@@ -46,35 +48,192 @@ def _call_llm_raw(role, system_prompt, user_message, max_tokens=3000):
         raise RuntimeError("The model returned an empty reply. Raise max_tokens and run again.")
     return text
 
+# ---------------------------------------------------------------------------
+# File types. Every file gets its name plus tags (#shell, #docker, #k8s) and rules match on either.
+# ---------------------------------------------------------------------------
+SHEBANG = re.compile(r"^#!.*\b(ba|da|k|z)?sh\b")
+DOCKERFILE = re.compile(r"(^|/)(Dockerfile([.-][\w.-]+)?|[\w.-]+\.Dockerfile)$", re.I)
+WANTED = re.compile(r"(\.(py|ya?ml|tf|sh|bash)|(^|/)Dockerfile([.-][\w.-]+)?|\.Dockerfile)$", re.I)
+
+def is_shell(fname, text):
+    return bool(re.search(r"\.(sh|bash)$", fname, re.I) or SHEBANG.search(text[:200]))
+
+def is_wanted(fname, text):
+    """Files we can check: known names, plus scripts with no extension that start with #!/bin/bash."""
+    return bool(WANTED.search(fname)) or ("." not in fname.split("/")[-1] and is_shell(fname, text))
+
+def tags_for(fname, text):
+    tags = [fname]
+    if is_shell(fname, text):
+        tags.append("#shell")
+    if DOCKERFILE.search(fname):
+        tags.append("#docker")
+    if re.search(r"\.ya?ml$", fname, re.I) and re.search(r"^apiVersion:", text, re.M) and re.search(r"^kind:", text, re.M):
+        tags.append("#k8s")
+    return tags
+
+SECRET_WORD = r"(password|passwd|secret|token|api_?key)"
 RULES = [
     # (rule id, severity, file match, regex, message)
-    ("HARDCODED-SECRET", "HIGH",   r"\.py$",       r"AKIA[0-9A-Z]{16}|(password|secret|api_key)\s*=\s*[\"'][^\"']+[\"']", "Secret written directly in code"),
-    ("SQL-INJECTION",    "HIGH",   r"\.py$",       r"execute\(.*(\+|f\"|f')",  "SQL query built by joining strings"),
+    ("HARDCODED-SECRET", "HIGH",   r"\.py$",       r"AKIA[0-9A-Z]{16}|(?i:" + SECRET_WORD + r"\w*\s*=\s*[\"'][^\"']+[\"'])", "Secret written directly in code"),
+    ("SQL-INJECTION",    "HIGH",   r"\.py$",       r"execute\(.*(\+|f\"|f'|[\"']\s*%|\.format\()",  "SQL query built by joining strings"),
     ("DEBUG-ON",         "MEDIUM", r"\.py$",       r"debug\s*=\s*True",         "Debug mode on (can leak internals)"),
     ("OPEN-BIND",        "MEDIUM", r"\.py$",       r"host\s*=\s*[\"']0\.0\.0\.0[\"']", "App listens on every network interface"),
-    ("IMAGE-LATEST",     "MEDIUM", r"Dockerfile$",  r"^FROM\s+\S+:latest",       "Base image not pinned to a version"),
-    ("UNPINNED-ACTION",  "MEDIUM", r"\.yml$",      r"uses:\s*\S+@(main|master)\s*$", "Pipeline action follows a moving branch"),
-    ("WRITE-ALL",        "HIGH",   r"\.yml$",      r"permissions:\s*write-all",   "Pipeline token can write everything"),
+    ("IMAGE-LATEST",     "MEDIUM", r"#docker$",    r"^FROM\s+(--\S+\s+)*\S+:latest", "Base image not pinned to a version"),
+    ("UNPINNED-ACTION",  "MEDIUM", r"\.ya?ml$",    r"uses:\s*\S+@(main|master)\s*$", "Pipeline action follows a moving branch"),
+    ("WRITE-ALL",        "HIGH",   r"\.ya?ml$",    r"permissions:\s*write-all",   "Pipeline token can write everything"),
     ("OPEN-TO-WORLD",    "HIGH",   r"\.tf$",       r"0\.0\.0\.0/0",            "Network rule open to the whole internet"),
-    ("PUBLIC-BUCKET",    "HIGH",   r"\.tf$",       r"acl\s*=\s*[\"']public-read[\"']", "Storage bucket readable by anyone"),
+    ("PUBLIC-BUCKET",    "HIGH",   r"\.tf$",       r"acl\s*=\s*[\"']public-read(-write)?[\"']", "Storage bucket readable by anyone"),
+
+    # Bash scripts (the first three also apply to commands inside Dockerfiles and pipeline YAML)
+    ("SH-PIPE-TO-SHELL", "HIGH",   r"#shell$|#docker$|\.ya?ml$",
+     r"\b(curl|wget)\b.*\|\s*(sudo\s+(-\S+\s+)*)?(\S*/)?(ba|da|k|z)?sh\b|\b(ba|z)?sh\s+(-c\s+)?[\"']?(<|\$)\(\s*(curl|wget)\b|(source|\.)\s+<\(\s*(curl|wget)\b",
+     "Downloads code and runs it without checking it"),
+    ("SH-TLS-OFF",       "HIGH",   r"#shell$|#docker$|\.ya?ml$",
+     r"\bcurl\b.*\s(-[a-zA-Z]*k[a-zA-Z]*|--insecure)\b|\bwget\b.*--no-check-certificate|StrictHostKeyChecking[= ]no",
+     "Security check of the connection is switched off"),
+    ("SH-CHMOD-777",     "MEDIUM", r"#shell$|#docker$|\.ya?ml$", r"\bchmod\s+(-\S+\s+)*(0?777|a\+rwx|ugo\+rwx)\b", "File made writable by everyone"),
+    ("SH-HARDCODED-SECRET", "HIGH", r"#shell$",    r"AKIA[0-9A-Z]{16}|(?i:\b\w*" + SECRET_WORD + r"\w*=[\"']?[^\s\"'$`(){}]{4,})", "Secret written directly in the script"),
+    ("SH-EVAL",          "HIGH",   r"#shell$",     r"(^|[;&|(]|\s)eval\s|\b(ba|z)?sh\s+-c\s+[\"']?\$", "Text is run as a command (command injection)"),
+    ("SH-UNSAFE-RM",     "HIGH",   r"#shell$",     r"\brm\s+(?=.*-\w*[rR]).*(\s\$\w|\s\$\{\w+\}|\$\{?\w+\}?\"?/)", "Delete uses a variable that could be empty or split"),
+
+    # Kubernetes manifests
+    ("K8S-PRIVILEGED",   "HIGH",   r"#k8s$",       r"\bprivileged:\s*true",     "Container has full control of the node"),
+    ("K8S-PRIV-ESC",     "HIGH",   r"#k8s$",       r"\ballowPrivilegeEscalation:\s*true", "Process can gain extra privileges"),
+    ("K8S-HOST-ACCESS",  "HIGH",   r"#k8s$",       r"\bhost(Network|PID|IPC):\s*true|\bhostPath:", "Pod reaches into the node itself"),
+    ("K8S-CLUSTER-ADMIN","HIGH",   r"#k8s$",       r"\bname:\s*[\"']?cluster-admin\b", "Account gets full control of the cluster"),
+    ("K8S-IMAGE-LATEST", "MEDIUM", r"#k8s$",       r"\bimage:\s*[\"']?(\S+:latest|[^\s:@\"']+)[\"']?\s*(#.*)?$", "Image not pinned to a version"),
 ]
+COMMENT_OK = ("SH-", "K8S-")        # these rules ignore comment lines (secrets are still reported)
+K8S_WORKLOAD = re.compile(r"^kind:\s*[\"']?(Deployment|StatefulSet|DaemonSet|ReplicaSet|Job|CronJob|Pod)\b", re.M)
+K8S_ENV_SECRET = re.compile(r"-\s*name:\s*[\"']?\w*" + SECRET_WORD + r"\w*[\"']?\s*\n\s*value:\s*[\"']?[^\s\"'$]", re.I)
+
+def logical_lines(text, join):
+    """Return [(line number, text)]. For bash and Dockerfiles, a command split over several lines becomes one line."""
+    out, buf, start = [], "", 0
+    for i, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not buf:
+            start = i
+        comment = line.startswith("#")
+        if join and not comment and line.endswith("\\"):
+            buf += line[:-1] + " "
+            continue
+        if join and not comment and line.endswith("|"):
+            buf += line + " "
+            continue
+        out.append((start, buf + line))
+        buf = ""
+    if buf:
+        out.append((start, buf))
+    return out
+
+def find_shellcheck():
+    beside_python = pathlib.Path(sys.executable).parent / "shellcheck"
+    return shutil.which("shellcheck") or (str(beside_python) if beside_python.is_file() else None)
+
+def shellcheck(fname, text):
+    """Run ShellCheck, the standard bash checker, if it is installed. It only reads the script, never runs it."""
+    tool = find_shellcheck()
+    if not tool:
+        return []
+    # The script is untrusted: do not let its own comments switch the checks off.
+    text = re.sub(r"#\s*shellcheck\s+", "# (ignored) ", text)
+    cmd = [tool, "--norc", "-f", "json", "-S", "info"] + ([] if SHEBANG.search(text[:200]) else ["-s", "bash"]) + ["-"]
+    try:
+        r = subprocess.run(cmd, input=text, capture_output=True, text=True, encoding="utf-8", timeout=30)
+        items = json.loads(r.stdout)
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        return [{"file": fname, "line": 0, "rule": "SHELLCHECK-FAILED", "severity": "HIGH", "message": "ShellCheck could not read this script"}]
+    found = []
+    for it in items:
+        # Keep errors, warnings and unquoted variables. SC1071 = not a shell it knows, SC2034 = unused
+        # variable (style, not safety), SC2115 = already covered by SH-UNSAFE-RM.
+        if it["code"] in (1071, 2034, 2115) or (it["level"] not in ("error", "warning") and it["code"] != 2086):
+            continue
+        found.append({"file": fname, "line": it["line"], "rule": f"SC{it['code']}",
+                      "severity": "HIGH" if it["level"] == "error" else "MEDIUM", "message": it["message"].split("\n")[0]})
+    return found
 
 def scan(files):
     """Return a list of findings: file, line number, rule, severity, message."""
     findings = []
+    def add(fname, line, rid, sev, msg):
+        findings.append({"file": fname, "line": line, "rule": rid, "severity": sev, "message": msg})
     for fname, text in files.items():
-        lines = text.splitlines()
+        tags = tags_for(fname, text)
+        lines = logical_lines(text, "#shell" in tags or "#docker" in tags)
         for rid, sev, fmatch, pattern, msg in RULES:
-            if not re.search(fmatch, fname):
+            if not any(re.search(fmatch, t) for t in tags):
                 continue
-            for i, line in enumerate(lines, 1):
-                if re.search(pattern, line.strip()):
-                    findings.append({"file": fname, "line": i, "rule": rid, "severity": sev, "message": msg})
-        # file-level rule: Dockerfile must switch to a non-root user
-        if fname.endswith("Dockerfile") and not any(l.strip().startswith("USER ") for l in lines):
-            findings.append({"file": fname, "line": 0, "rule": "RUNS-AS-ROOT", "severity": "HIGH",
-                             "message": "Container runs as root (no USER line)"})
+            for i, line in lines:
+                if line.startswith("#") and rid.startswith(COMMENT_OK) and "SECRET" not in rid:
+                    continue
+                if re.search(pattern, line):
+                    add(fname, i, rid, sev, msg)
+        if "#docker" in tags:
+            check_dockerfile(fname, lines, add)
+        if "#shell" in tags:
+            if not re.search(r"^\s*set\s+(-\w*e|(-\w+\s+)*-o\s+errexit)|^#!.*\s-\w*e", text, re.M):
+                add(fname, 0, "SH-NO-STRICT-MODE", "MEDIUM", "Script keeps going after an error (no set -e)")
+            findings.extend(shellcheck(fname, text))
+        if "#k8s" in tags:
+            check_k8s(fname, text, add)
     return findings
+
+def check_dockerfile(fname, lines, add):
+    """Whole-file Dockerfile checks: base image has a version, and the LAST user is not root."""
+    user, stages = None, {"scratch"}
+    for i, line in lines:
+        m = re.match(r"FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?", line, re.I)
+        if m:
+            user, image = None, m.group(1)
+            if image.lower() not in stages and "$" not in image and "@" not in image and ":" not in image.split("/")[-1]:
+                add(fname, i, "IMAGE-LATEST", "MEDIUM", "Base image has no version, so it means latest")
+            if m.group(2):
+                stages.add(m.group(2).lower())
+        m = re.match(r"USER\s+(\S+)", line, re.I)
+        if m:
+            user = m.group(1).split(":")[0]
+    if user in (None, "root", "0"):
+        add(fname, 0, "RUNS-AS-ROOT", "HIGH", "Container runs as root (no USER line, or USER root)")
+
+def check_k8s(fname, text, add):
+    """Whole-object Kubernetes checks. One file can hold several objects split by ---."""
+    start = 1
+    for doc in re.split(r"(?m)^---.*$", text):
+        live = "\n".join("" if l.strip().startswith("#") else l for l in doc.split("\n"))
+        for m in K8S_ENV_SECRET.finditer(live):
+            add(fname, start + live[:m.start()].count("\n"), "K8S-SECRET-IN-ENV", "HIGH", "Secret written in the manifest (use a Secret object)")
+        if K8S_WORKLOAD.search(live):
+            if not re.search(r"\brunAsNonRoot:\s*true", live) or re.search(r"\brunAsUser:\s*0\s*$", live, re.M):
+                add(fname, 0, "K8S-RUNS-AS-ROOT", "HIGH", "Pod may run as root (set runAsNonRoot: true)")
+            if not re.search(r"^\s*limits:", live, re.M):
+                add(fname, 0, "K8S-NO-LIMITS", "MEDIUM", "No memory or CPU limit, one pod can starve the node")
+        start += doc.count("\n")
+
+def check_fix(files, fixed):
+    """Re-scan the Fixer's files, and refuse 'fixes' that only delete the code or break it."""
+    findings = scan(fixed)
+    count = lambda t: sum(1 for l in t.splitlines() if l.strip() and not l.strip().startswith("#"))
+    for name, new in fixed.items():
+        old = files.get(name, "")
+        if new == old:
+            continue
+        if count(new) < count(old) * 0.5:
+            findings.append({"file": name, "line": 0, "rule": "FIX-DELETED-CODE", "severity": "HIGH",
+                             "message": "The fix removed more than half of the file"})
+        if name.endswith(".py") and parses(old) and not parses(new):
+            findings.append({"file": name, "line": 0, "rule": "FIX-BROKE-CODE", "severity": "HIGH",
+                             "message": "The fixed Python file no longer runs (syntax error)"})
+    return findings
+
+def parses(code):
+    try:
+        ast.parse(code)
+        return True
+    except (SyntaxError, ValueError):
+        return False
 
 def findings_text(findings):
     if not findings:
@@ -100,6 +259,12 @@ Rewrite ONLY the files that need changes so every finding is fixed:
 - Docker base image pinned to a version, and a non-root USER added
 - pipeline uses least-privilege permissions (contents: read) and a version-pinned action (for example @v4)
 - Terraform: no 0.0.0.0/0 (use 10.0.0.0/16), bucket acl private
+- bash: start with set -euo pipefail, quote every variable, never use eval, never pipe a download into a shell
+  (download to a file and check its sha256 first), keep TLS checks on, no chmod 777, and when deleting a path built
+  from a variable write it as "${VAR:?}" so an empty value stops the script
+- Kubernetes: runAsNonRoot true, allowPrivilegeEscalation false, no privileged/hostPath/hostNetwork, pinned image tag,
+  cpu and memory limits, secrets through valueFrom.secretKeyRef
+Keep everything the file already does. Never fix a problem by deleting working code.
 Reply ONLY in this exact format, one block per changed file, with no other text:
 ### FILE: <path>
 ```
@@ -148,12 +313,26 @@ def parse_files(reply, fallback):
     out = dict(fallback)
     for m in re.finditer(r"### FILE:\s*(\S+)\s*\n```[a-zA-Z]*\n(.*?)```", reply, re.S):
         path, body = m.group(1).strip().strip("`*"), m.group(2)
-        if path in out:
-            out[path] = body
+        if path in out and body.strip() != out[path].strip():
+            out[path] = body.rstrip("\n") + "\n"
     return out
 
 def pack_files(files):
     return "\n\n".join(f"### FILE: {n}\n```\n{t}\n```" for n, t in files.items())
+
+def guard(verdict, remaining, injection):
+    """Plain code has the last word. The AI cannot approve while findings remain or an injection was found."""
+    reasons = []
+    if remaining:
+        reasons.append("(Guard: findings remain, so this cannot be approved.)")
+    if injection:
+        reasons.append("(Guard: possible prompt injection found in the files. A human must review before merge.)")
+    if reasons:
+        verdict = verdict.replace("DECISION: APPROVE", "DECISION: BLOCK")
+        if not verdict.startswith("DECISION: BLOCK"):
+            verdict = "DECISION: BLOCK\n" + verdict
+        verdict += "\n" + "\n".join(reasons)
+    return verdict
 
 def run_pipeline(files, max_rounds=2):
     injection = check_injection(files)
@@ -178,13 +357,13 @@ def run_pipeline(files, max_rounds=2):
     for rnd in range(1, max_rounds + 1):
         print("\n" + "=" * 70, f"\n4. FIXER AGENT (round {rnd})\n" + "=" * 70)
         msg = "ORIGINAL FILES:\n" + pack_files(files) + "\n\nREVIEWER NOTES:\n" + review + note
-        reply = call_llm("fixer", FIXER, msg, max_tokens=4000)
+        reply = call_llm("fixer", FIXER, msg, max_tokens=8000)
         fixed = parse_files(reply, files)
         changed = [n for n in files if fixed[n] != files[n]]
         print("Files changed:", changed or "none")
 
         print("\n" + "=" * 70, f"\n5. TESTER (re-scan after round {rnd})\n" + "=" * 70)
-        remaining = scan(fixed)
+        remaining = check_fix(files, fixed)
         print(findings_text(remaining))
         if not remaining:
             break
@@ -196,15 +375,7 @@ def run_pipeline(files, max_rounds=2):
                f"AFTER FIX: {len(remaining)} findings remaining\n{findings_text(remaining)}\n\n"
                f"TRIAGE NOTES:\n{triage}\n\nREVIEWER NOTES:\n{review}")
     verdict = call_llm("approver", APPROVER, summary)
-    # GUARD: code has the last word. The AI cannot approve a pipeline that still has findings.
-    if remaining and "DECISION: APPROVE" in verdict:
-        verdict = verdict.replace("DECISION: APPROVE", "DECISION: BLOCK") + "\n(Guard overruled the AI: findings remain.)"
-    # GUARD 2: if a file tried to instruct the AI, a human must look. Never auto-approve.
-    if injection:
-        verdict = verdict.replace("DECISION: APPROVE", "DECISION: BLOCK")
-        if not verdict.startswith("DECISION: BLOCK"):
-            verdict = "DECISION: BLOCK\n" + verdict
-        verdict += "\n(Guard: possible prompt injection found in the files. A human must review before merge.)"
+    verdict = guard(verdict, remaining, injection)
     print(verdict)
     return {"before": before, "after": remaining, "fixed": fixed, "verdict": verdict, "injection": injection, "review": review}
 
@@ -244,6 +415,64 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t demo-app .
 """,
+"scripts/deploy.sh": """#!/usr/bin/env bash
+# Builds and deploys the demo app
+set -euo pipefail
+
+: "${DB_PASSWORD:?Set DB_PASSWORD before running}"
+: "${INSTALLER_SHA256:?Set the expected checksum of install.sh}"
+BUILD_DIR="${BUILD_DIR:-./build}"
+
+curl -fsSL -o /tmp/install.sh https://get.example.com/install.sh
+echo "${INSTALLER_SHA256}  /tmp/install.sh" | sha256sum -c -
+bash /tmp/install.sh
+
+rm -rf "${BUILD_DIR:?}/cache"
+chmod 755 /var/www/demo-app
+
+case "${1:-}" in
+  build) docker build -t demo-app:1.0.0 . ;;
+  *) echo "Usage: deploy.sh build" >&2; exit 2 ;;
+esac
+""",
+"k8s/deployment.yaml": """apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-app
+  template:
+    metadata:
+      labels:
+        app: demo-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: web
+          image: demo-app:1.0.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: demo-app
+                  key: db-password
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+""",
 "main.tf": """resource "aws_security_group" "web" {
   name = "web-sg"
   ingress {
@@ -261,20 +490,22 @@ resource "aws_s3_bucket" "logs" {
 """,
 }
 
+def dry_fixer(message):
+    """Canned fixes exist only for the bundled sample app. Anyone else's files are left alone."""
+    names = set(re.findall(r"^### FILE: (\S+)$", message, re.M))
+    return pack_files(SAFE_FILES) if set(SAFE_FILES) <= names else "[dry run] No canned fix for these files."
+
 DRY_REPLIES = {
-    "triage":   lambda: "[dry run] Triage: ranked the findings, HIGH ones first.",
-    "reviewer": lambda: "[dry run] Reviewer: all findings marked REAL.",
-    "fixer":    lambda: pack_files(SAFE_FILES),
-    "approver": lambda: "DECISION: APPROVE\n[dry run] Secrets moved to environment, SQL parameterised, container non-root, pipeline least-privilege, network and bucket closed.",
+    "triage":   lambda m: "[dry run] Triage: ranked the findings, HIGH ones first.",
+    "reviewer": lambda m: "[dry run] Reviewer: all findings marked REAL.",
+    "fixer":    dry_fixer,
+    "approver": lambda m: "DECISION: APPROVE\n[dry run] Canned comment. No AI looked at this code.",
 }
 
 
 # ---------------------------------------------------------------------------
 # Command line: run the Guardian on a real folder (this is what Docker runs)
 # ---------------------------------------------------------------------------
-import sys, pathlib
-
-WANTED = re.compile(r"(\.py|\.ya?ml|\.tf|Dockerfile)$")
 SKIP_DIRS = {".git", "node_modules", "_guardian_out", "__pycache__", ".venv"}
 
 def load_folder(folder):
@@ -282,9 +513,53 @@ def load_folder(folder):
     root = pathlib.Path(folder)
     for p in sorted(root.rglob("*")):
         rel = p.relative_to(root)
-        if p.is_file() and not (set(rel.parts) & SKIP_DIRS) and WANTED.search(p.name):
-            files[rel.as_posix()] = p.read_text(errors="replace")
+        # Never follow links: a repo could hold x.py -> /proc/self/environ and leak our API key to the model.
+        if set(rel.parts) & SKIP_DIRS or p.is_symlink() or not p.is_file():
+            continue
+        if not WANTED.search(p.name):
+            if "." in p.name:
+                continue
+            with p.open("rb") as f:
+                if f.read(2) != b"#!":
+                    continue
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if is_wanted(rel.as_posix(), text):
+            files[rel.as_posix()] = text
     return files
+
+def option(name):
+    """Read --name=value from the command line."""
+    return next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith(f"--{name}=")), None)
+
+def out_folder(folder):
+    """Where results go: --out=DIR, or _guardian_out inside the scanned folder."""
+    out = pathlib.Path(option("out") or pathlib.Path(folder) / "_guardian_out")
+    if out.is_symlink():
+        sys.exit(f"Refusing to write: {out} is a link")
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+def diff_text(files, fixed):
+    """The suggested fixes as a normal +/- diff."""
+    return "\n".join("\n".join(difflib.unified_diff(files[n].splitlines(), fixed[n].splitlines(), f"a/{n}", f"b/{n}", lineterm=""))
+                     for n in files if fixed[n] != files[n])
+
+def hide_secrets(text):
+    """Logs are read by many people, so never print a secret we just found."""
+    text = re.sub(r"AKIA[0-9A-Z]{16}", "AKIA***", text)
+    text = re.sub(r"(?i)(" + SECRET_WORD + r"\w*[\"']?\s*[=:]\s*)([\"']?)(?![\"']?[$?])[^\s\"'(){}\[\]]{4,}", r"\1\3***", text)
+    return re.sub(r"(?i)(name:\s*[\"']?\w*" + SECRET_WORD + r"\w*[\"']?\s*\n[-+ ]\s*value:\s*)\S+", r"\1***", text)
+
+def write_fixed(out, files, fixed):
+    for name, text in fixed.items():
+        if text != files[name]:
+            dest = out / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text, encoding="utf-8", newline="\n")
+    (out / "fixes.diff").write_text(diff_text(files, fixed) + "\n", encoding="utf-8", newline="\n")
+    if "--show-diff" in sys.argv:
+        print("\n" + "=" * 70, "\nSUGGESTED FIXES (diff)\n" + "=" * 70)
+        print(hide_secrets(diff_text(files, fixed)) or "No changes suggested.")
 
 def main():
     global DRY_RUN
@@ -292,14 +567,16 @@ def main():
     if "--dry-run" in sys.argv:
         DRY_RUN = True
     if not args:
-        print("Usage: python guardian.py <folder> [--dry-run]")
+        print("Usage: python guardian.py <folder> [--dry-run] [--strict] [--ask-human] [--out=DIR] [--show-diff]")
         sys.exit(2)
     folder = args[0]
     files = load_folder(folder)
     if not files:
-        print("No .py, .yml, .tf or Dockerfile files found in", folder)
+        print("No bash, Python, YAML, Terraform or Dockerfile files found in", folder)
         sys.exit(2)
     print(f"Guardian: {len(files)} files from {folder}  (DRY_RUN={DRY_RUN})")
+    if not find_shellcheck():
+        print("Note: ShellCheck is not installed, so bash gets only the built-in rules. Run: pip install -r requirements.txt")
     result = run_pipeline(files)
     decision = "APPROVE" if result["verdict"].startswith("DECISION: APPROVE") else "BLOCK"
 
@@ -330,13 +607,8 @@ def main():
     audit("final", decision=decision)
     print(f"\nFINAL DECISION: {decision}   (human approval: {human})")
 
-    out = pathlib.Path(folder) / "_guardian_out"
-    out.mkdir(exist_ok=True)
-    for name, text in result["fixed"].items():
-        if text != files[name]:
-            dest = out / name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(text)
+    out = out_folder(folder)
+    write_fixed(out, files, result["fixed"])
     (out / "audit.jsonl").write_text("\n".join(json.dumps(e) for e in AUDIT) + "\n")
     (out / "report.md").write_text("# Pipeline Guardian report\n\n" + result["verdict"] + f"\n\nFINAL DECISION: {decision} (human approval: {human})\n\n"
                                    "## Findings before\n" + findings_text(result["before"]) + "\n\n## Findings after\n" +

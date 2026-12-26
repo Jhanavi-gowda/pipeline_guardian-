@@ -1,0 +1,28 @@
+# Default: nobody can call our pods.
+# The dashboard has no login, so the only way in is "kubectl port-forward" from your own machine.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all-incoming
+  namespace: guardian
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Our pods may only look up names (DNS) and make HTTPS calls (GitHub and the AI API).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-and-https-out
+  namespace: guardian
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+        - port: 443
+          protocol: TCP

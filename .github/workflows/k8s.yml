@@ -1,0 +1,49 @@
+name: tests-and-kubernetes
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-lg.txt pytest==9.2.0
+      - run: python -m pytest -q tests
+
+  kubernetes:
+    # Starts a real (small) Kubernetes cluster inside GitHub, installs the Guardian and runs a scan.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create a cluster
+        run: kind create cluster --name guardian --wait 120s
+      - name: Install the Guardian
+        run: bash scripts/k8s-up.sh
+      - name: Dashboard answers
+        run: |
+          kubectl -n guardian port-forward service/guardian-web 8000:80 &
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://localhost:8000/healthz
+      - name: A scan of the unsafe sample app must be blocked
+        env:
+          REPO: https://github.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          set -o pipefail
+          if bash scripts/k8s-scan.sh "$REPO" "$BRANCH" sample_app | tee scan.log; then
+            echo "The unsafe sample was approved. That is wrong."; exit 1
+          fi
+          grep -q "FINAL DECISION: BLOCK" scan.log
+      - name: Show what happened, if something failed
+        if: failure()
+        run: |
+          kubectl -n guardian get all
+          kubectl -n guardian describe pods

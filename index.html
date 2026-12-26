@@ -22,13 +22,13 @@ td{padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top;overfl
 .pill{border:1px solid var(--line);border-radius:99px;padding:1px 9px;white-space:nowrap}.HIGH{color:var(--bad)}.MEDIUM{color:var(--warn)}
 pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.5 ui-monospace,Consolas,monospace;max-height:320px;overflow:auto;background:var(--bg);border-radius:8px;padding:10px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:16px}
-.hidden{display:none}label{display:flex;gap:6px;align-items:center}
+#out{display:grid;gap:16px}#out.hidden,.hidden{display:none}label{display:flex;gap:6px;align-items:center}
 .scroll{overflow-x:auto}
 </style></head><body><main>
 <header><h1>Pipeline Guardian</h1><p class="mut">Drop pipeline files in. Scanner, Triage, Reviewer, Fixer, Tester and Approver check them. Code makes the final call.</p></header>
 
 <section class="card">
-  <div id="drop">Drop files here (.py .yml .tf Dockerfile), or use the buttons
+  <div id="drop">Drop files here (.sh .py .yml .tf Dockerfile, Kubernetes YAML), or use the buttons
     <div class="row" style="justify-content:center;margin-top:10px">
       <button id="pick">Choose files</button><button id="sample">Load sample app</button>
     </div>
@@ -43,7 +43,7 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.5 ui-mono
   </div>
 </section>
 
-<div id="out" class="hidden" style="display:grid;gap:16px">
+<div id="out" class="hidden">
   <div id="inj" class="alert hidden"></div>
   <div class="row"><div id="dec" class="big"></div><span class="mut" id="decnote"></span></div>
   <div class="tiles">
@@ -66,9 +66,9 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.5 ui-mono
 </div>
 <script>
 const $=id=>document.getElementById(id);let files={},last=null;
-const OK=/(\.py|\.ya?ml|\.tf|Dockerfile)$/;
+const OK=/(\.(py|ya?ml|tf|sh|bash)|Dockerfile([.-][\w.-]+)?)$/i;
 function show(){const n=Object.keys(files).length;$('loaded').textContent=n?n+' file(s): '+Object.keys(files).join(', '):'No files loaded.';$('run').disabled=!n}
-async function add(list){for(const f of list){if(OK.test(f.name)){files[f.webkitRelativePath||f.name]=await f.text()}}show()}
+async function add(list){for(const f of list){const t=await f.text();if(OK.test(f.name)||(!f.name.includes('.')&&t.startsWith('#!')))files[f.webkitRelativePath||f.name]=t}show()}
 $('pick').onclick=()=>$('fi').click();$('fi').onchange=e=>add(e.target.files);
 $('sample').onclick=async()=>{const r=await fetch('/sample');files=await r.json();show()};
 const d=$('drop');d.ondragover=e=>{e.preventDefault();d.classList.add('on')};d.ondragleave=()=>d.classList.remove('on');

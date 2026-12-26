@@ -1,0 +1,104 @@
+# One scan of one public GitHub repo. Start it with:  kubectl create -f k8s/jobs/scan-job.yaml
+# Change the three values marked CHANGE ME to scan something else.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: guardian-scan-
+  namespace: guardian
+  labels:
+    app: guardian-scan
+spec:
+  backoffLimit: 0                  # exit code 1 means BLOCK, not a crash, so never retry
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 86400   # Kubernetes deletes the finished scan after a day
+  template:
+    metadata:
+      labels:
+        app: guardian-scan
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Step 1: download the code. This container never sees the AI key.
+        - name: fetch
+          image: pipeline-guardian:2.0.0
+          imagePullPolicy: IfNotPresent
+          command: ["git", "clone", "--depth=1", "--branch=$(GIT_REF)", "--", "$(REPO_URL)", "/work/repo"]
+          env:
+            - name: REPO_URL
+              value: "https://github.com/Jhanavi-gowda/pipeline_guardian-"   # CHANGE ME
+            - name: GIT_REF
+              value: "main"                                                  # CHANGE ME (branch or tag)
+            - name: HOME
+              value: /tmp
+            - name: GIT_TERMINAL_PROMPT
+              value: "0"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      containers:
+        # Step 2: scan it. The code is mounted read-only.
+        - name: scan
+          image: pipeline-guardian:2.0.0
+          imagePullPolicy: IfNotPresent
+          args: ["/work/repo/$(SCAN_DIR)", "--strict", "--show-diff", "--out=/out"]
+          env:
+            - name: SCAN_DIR
+              value: "sample_app"                                            # CHANGE ME ("." = whole repo)
+          envFrom:
+            - configMapRef:
+                name: guardian-config
+            - secretRef:
+                name: guardian-ai
+                optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: work
+              mountPath: /work
+              readOnly: true
+            - name: out
+              mountPath: /out
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: out
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

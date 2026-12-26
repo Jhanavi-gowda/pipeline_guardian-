@@ -1,7 +1,7 @@
 """Pipeline Guardian built as a LangGraph agent graph.
 Same scanner, prompts, guard and safety rules as guardian.py. LangGraph runs the flow:
 nodes = steps, edges = order, one conditional edge = the Fixer/Tester retry loop.
-Usage: python guardian_lg.py <folder> [--dry-run] [--strict] [--ask-human] [--graph]"""
+Usage: python guardian_lg.py <folder> [--dry-run] [--strict] [--ask-human] [--graph] [--out=DIR] [--show-diff]"""
 import sys, re, json, pathlib
 from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
@@ -38,7 +38,7 @@ def scanner_node(s):
     return {"before": before, "fixed": s["files"], "remaining": before, "round": 0, "note": ""}
 
 def tester_node(s):
-    remaining = g.scan(s["fixed"])
+    remaining = g.check_fix(s["files"], s["fixed"])
     print(f"[5 Tester] round {s['round']}: {len(remaining)} findings remain")
     note = ""
     if remaining:
@@ -47,14 +47,7 @@ def tester_node(s):
     return {"remaining": remaining, "note": note}
 
 def guard_node(s):
-    v = s["verdict"]
-    if s["remaining"] and "DECISION: APPROVE" in v:   # AI cannot approve while findings remain
-        v = v.replace("DECISION: APPROVE", "DECISION: BLOCK") + "\n(Guard overruled the AI: findings remain.)"
-    if s["injection"]:                                 # injection means a human must look
-        v = v.replace("DECISION: APPROVE", "DECISION: BLOCK")
-        if not v.startswith("DECISION: BLOCK"):
-            v = "DECISION: BLOCK\n" + v
-        v += "\n(Guard: possible prompt injection found. A human must review before merge.)"
+    v = g.guard(s["verdict"], s["remaining"], s["injection"])
     decision = "APPROVE" if v.startswith("DECISION: APPROVE") else "BLOCK"
     g.audit("guard_decision", decision=decision)
     print("[7 Guard]", decision)
@@ -92,7 +85,7 @@ def reviewer_node(s):
 
 def fixer_node(s):
     msg = "ORIGINAL FILES:\n" + g.pack_files(s["files"]) + "\n\nREVIEWER NOTES:\n" + s["review"] + s.get("note", "")
-    reply = g.call_llm("fixer", g.FIXER, msg, max_tokens=4000)
+    reply = g.call_llm("fixer", g.FIXER, msg, max_tokens=8000)
     return {"fixed": g.parse_files(reply, s["files"]), "round": s["round"] + 1}
 
 def approver_node(s):
@@ -131,7 +124,7 @@ def main():
     if "--dry-run" in sys.argv:
         g.DRY_RUN = True
     if not args:
-        print("Usage: python guardian_lg.py <folder> [--dry-run] [--strict] [--ask-human] [--graph]")
+        print("Usage: python guardian_lg.py <folder> [--dry-run] [--strict] [--ask-human] [--graph] [--out=DIR] [--show-diff]")
         sys.exit(2)
     files = g.load_folder(args[0])
     if not files:
@@ -142,10 +135,8 @@ def main():
     g.audit("reviewer_vs_scanner", scanner_findings=len(s["before"]), reviewer_said_false_alarm=ai_dismissed)
     g.audit("final", decision=s["decision"], framework="langgraph")
     print(f"\nFINAL DECISION: {s['decision']}   (human approval: {s['human']})")
-    out = pathlib.Path(args[0]) / "_guardian_out"; out.mkdir(exist_ok=True)
-    for n, t in s["fixed"].items():
-        if t != files[n]:
-            d = out / n; d.parent.mkdir(parents=True, exist_ok=True); d.write_text(t)
+    out = g.out_folder(args[0])
+    g.write_fixed(out, files, s["fixed"])
     (out / "audit.jsonl").write_text("\n".join(json.dumps(e) for e in g.AUDIT) + "\n")
     (out / "report.md").write_text("# Pipeline Guardian report (LangGraph)\n\n" + s["verdict"] +
         f"\n\nFINAL DECISION: {s['decision']} (human approval: {s['human']})\n\n## Findings before\n" +

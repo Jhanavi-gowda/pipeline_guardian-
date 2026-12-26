@@ -1,0 +1,9 @@
+# Plain settings. The AI key is NOT here: it goes in a Secret made from your .env file (see README).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: guardian-config
+  namespace: guardian
+data:
+  GUARDIAN_MODEL: glm-4.7-flash
+  GUARDIAN_DRY_RUN: auto        # auto = use the AI if a key is set, otherwise practice mode

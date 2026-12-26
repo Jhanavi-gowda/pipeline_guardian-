@@ -1,9 +1,10 @@
 FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt && useradd -m guardian
+RUN pip install --no-cache-dir -r requirements.txt && useradd -m -u 10001 guardian
 COPY guardian.py server.py index.html ./
 COPY sample_app ./sample_app
-USER guardian
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOST=0.0.0.0 PORT=8000
+USER 10001
 EXPOSE 8000
-ENTRYPOINT ["python", "server.py"]
+ENTRYPOINT ["python", "/app/server.py"]

@@ -1,0 +1,84 @@
+# The dashboard: two copies, so one can restart while the other keeps working.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: guardian-web
+  namespace: guardian
+  labels:
+    app: guardian-web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: guardian-web
+  template:
+    metadata:
+      labels:
+        app: guardian-web
+    spec:
+      automountServiceAccountToken: false     # the app never talks to Kubernetes, so give it no key to it
+      terminationGracePeriodSeconds: 60       # let a running scan finish
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: pipeline-guardian-web:2.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: guardian-config
+            - secretRef:
+                name: guardian-ai
+                optional: true                # no key yet? it still starts, in practice mode
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:                     # ready to get visitors?
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:                      # still alive? if not, restart it
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+# One fixed address in front of the two copies.
+apiVersion: v1
+kind: Service
+metadata:
+  name: guardian-web
+  namespace: guardian
+spec:
+  selector:
+    app: guardian-web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

@@ -1,7 +1,8 @@
 FROM python:3.12-slim
 WORKDIR /app
 COPY requirements-lg.txt .
-RUN pip install --no-cache-dir -r requirements-lg.txt && useradd -m guardian
+RUN pip install --no-cache-dir -r requirements-lg.txt && useradd -m -u 10001 guardian
 COPY guardian.py guardian_lg.py ./
-USER guardian
-ENTRYPOINT ["python", "guardian_lg.py"]
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+USER 10001
+ENTRYPOINT ["python", "/app/guardian_lg.py"]

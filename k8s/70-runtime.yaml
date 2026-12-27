@@ -1,0 +1,90 @@
+# The Runtime agent: watches the apps that are already running. No AI key.
+# Its account may only READ the list of pods. It cannot change, start, stop or open anything, and cannot read Secrets.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: guardian-runtime
+  namespace: guardian
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: guardian-runtime-read-pods
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: guardian-runtime-read-pods
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: guardian-runtime-read-pods
+subjects:
+  - kind: ServiceAccount
+    name: guardian-runtime
+    namespace: guardian
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: guardian-runtime
+  namespace: guardian
+  labels:
+    app: guardian-runtime
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: guardian-runtime
+  template:
+    metadata:
+      labels:
+        app: guardian-runtime
+    spec:
+      serviceAccountName: guardian-runtime
+      automountServiceAccountToken: true      # the only pod that may talk to Kubernetes, and it can only read
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: runtime
+          image: pipeline-guardian-web:2.3.0
+          imagePullPolicy: IfNotPresent
+          args: ["/app/runtime_agent.py"]
+          envFrom:
+            - configMapRef:
+                name: guardian-config
+          env:
+            - name: GUARDIAN_RUNTIME_DOOR   # needed: the pod waits until you create this Secret
+              valueFrom:
+                secretKeyRef:
+                  name: guardian-runtime-door
+                  key: token
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

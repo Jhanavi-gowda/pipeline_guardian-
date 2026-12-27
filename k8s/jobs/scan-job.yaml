@@ -28,7 +28,7 @@ spec:
       initContainers:
         # Step 1: download the code. This container never sees the AI key.
         - name: fetch
-          image: pipeline-guardian:2.2.0
+          image: pipeline-guardian:2.3.0
           imagePullPolicy: IfNotPresent
           command: ["git", "clone", "--depth=1", "--branch=$(GIT_REF)", "--", "$(REPO_URL)", "/work/repo"]
           env:
@@ -60,7 +60,7 @@ spec:
       containers:
         # Step 2: scan it. The code is mounted read-only.
         - name: scan
-          image: pipeline-guardian:2.2.0
+          image: pipeline-guardian:2.3.0
           imagePullPolicy: IfNotPresent
           args: ["/work/repo/$(SCAN_DIR)", "--strict", "--show-diff", "--out=/out"]
           env:

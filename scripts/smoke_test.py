@@ -57,6 +57,17 @@ if len(sys.argv) > 3:       # a repo address and branch: really download it
     assert "Pipeline Guardian report" in api(f"runs/{r['id']}/report")["text"]
     print("OK: repo downloaded and its old commits read")
 
+if "--runtime" in sys.argv:       # does the Runtime agent really see this cluster?
+    for _ in range(40):
+        seen = {a["app"]: a for a in api("runtime")["apps"]}
+        if "guardian-manager" in seen:
+            break
+        time.sleep(3)
+    assert "guardian-manager" in seen, seen
+    assert not [x for a in seen.values() if a["app"].startswith("guardian-") for x in a["alerts"] if x["level"] == "HIGH"], seen
+    print("OK: the Runtime agent sees the running apps")
+
+assert len(api("overview")["steps"]) == 8 and api("backup", {})["backups"]
 try:
     urllib.request.urlopen(base + "/internal/next")
     sys.exit("The internal door is open to the outside")

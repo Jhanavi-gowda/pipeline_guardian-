@@ -89,7 +89,7 @@ def test_our_own_files_pass():
     for folder in ("k8s", "scripts"):
         files.update({f"{folder}/{n}": t for n, t in g.load_folder(ROOT / folder).items()})
     files.update({p.name: p.read_text() for p in ROOT.glob("Dockerfile*")})
-    files.update({n: (ROOT / n).read_text() for n in ("server.py", "manager.py", "watcher.py", "depcheck.py", "history.py", "github_agent.py")})
+    files.update({n: (ROOT / n).read_text() for n in ("server.py", "manager.py", "watcher.py", "depcheck.py", "history.py", "github_agent.py", "stages.py", "runtime_agent.py")})
     assert len(files) >= 12
     assert g.scan(files) == []
 

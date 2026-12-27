@@ -1,12 +1,12 @@
-# One image for three pods: dashboard (server.py), Manager (manager.py) and Watcher (watcher.py).
+# One image for four pods: dashboard (server.py), Manager (manager.py), Watcher (watcher.py) and Runtime agent (runtime_agent.py).
 FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd -m -u 10001 guardian
-COPY guardian.py depcheck.py history.py github_agent.py manager.py watcher.py server.py index.html ./
+COPY guardian.py depcheck.py stages.py history.py github_agent.py runtime_agent.py manager.py watcher.py server.py index.html ./
 COPY sample_app ./sample_app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOST=0.0.0.0 PORT=8000
-RUN mkdir /data && chown 10001:10001 /data
+RUN mkdir /data /backup && chown 10001:10001 /data /backup
 ENV DATA_DIR=/data
 USER 10001
 EXPOSE 8000

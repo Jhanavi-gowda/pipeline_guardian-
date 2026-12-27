@@ -1,5 +1,5 @@
 # Plain settings. Secrets are NOT here (see README): the AI key goes in "guardian-ai",
-# and the passwords the agents use to talk to the Manager go in "guardian-internal" and "guardian-github-door".
+# and the passwords the agents use to talk to the Manager go in "guardian-internal" "guardian-github-door" and "guardian-runtime-door".
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -11,4 +11,4 @@ data:
   MANAGER_URL: http://guardian-manager:8001
   GUARDIAN_PR_REPOS: Jhanavi-gowda/pipeline_guardian-    # watch Pull Requests here. Several: put a space between them
   GUARDIAN_PR_AI_FOR: Jhanavi-gowda       # only these people's Pull Requests may use the AI key. Others get the plain scan
-  GUARDIAN_ALLOW_SELF_APPROVAL: "true"    # "true" is only for trying it alone. In a team, set "false".
+  GUARDIAN_ALLOW_SELF_APPROVAL: "true"    # only the starting value. Change it on the Settings page (Company mode).

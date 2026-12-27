@@ -27,7 +27,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: github
-          image: pipeline-guardian:2.2.0
+          image: pipeline-guardian:2.3.0
           imagePullPolicy: IfNotPresent
           command: ["python", "/app/github_agent.py"]
           envFrom:

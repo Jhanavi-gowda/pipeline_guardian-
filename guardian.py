@@ -354,6 +354,27 @@ Use only the facts given. Do not invent versions."""
 SECRETS = """You are the SECRETS agent. You receive a list of secrets found in old commits. The values are hidden from you.
 In at most 8 short, plain lines say which look most dangerous and which look like test values.
 Always remind the reader: a leaked secret must be cancelled and replaced. Deleting it from the code is not enough."""
+THREAT = """You are the THREAT agent. You think like an attacker before the code is released.
+You receive what the change touches (facts from plain code) and the problems already found.
+In at most 6 short, plain lines: name the 3 most likely attacks on this change, and one thing that would stop each.
+Use only the facts given."""
+
+TEST = """You are the TEST agent. You receive the names of changed functions and files, and the problems found.
+In at most 6 short, plain lines suggest the most useful tests to write, the riskiest part first. Do not write code."""
+
+IMAGE = """You are the IMAGE agent. You receive problems in Dockerfiles, found by plain code.
+In at most 6 short, plain lines say what to change first and why. If there are none, say the image files look fine."""
+
+DEPLOY = """You are the DEPLOY agent. You receive problems in Kubernetes files, found by plain code.
+In at most 6 short, plain lines say what to change before going live and why. If there are none, say so."""
+
+RUNTIME = """You are the RUNTIME agent. You receive alerts about apps that are running in a Kubernetes cluster.
+In at most 8 short, plain lines say what to look at first, what probably causes it, and what to check. Use only the facts given."""
+THREAT += SAFETY
+TEST += SAFETY
+IMAGE += SAFETY
+DEPLOY += SAFETY
+RUNTIME += SAFETY
 DEPENDENCY += SAFETY
 SECRETS += SAFETY
 
@@ -600,6 +621,11 @@ DRY_REPLIES = {
     "manager":  lambda m: "NEXT: DONE\n[dry run] Manager: every agent has answered. Please check the findings and decide.",
     "dependency": lambda m: "[dry run] Dependency: update the HIGH ones first.",
     "secrets":  lambda m: "[dry run] Secrets: cancel and replace every real key in this list.",
+    "threat":   lambda m: "[dry run] Threat: the list of what this change touches is real. The AI would add likely attacks.",
+    "test":     lambda m: "[dry run] Test: the AI would suggest tests here.",
+    "image":    lambda m: "[dry run] Image: fix the items in the table, HIGH ones first.",
+    "deploy":   lambda m: "[dry run] Deploy: fix the items in the table, HIGH ones first.",
+    "runtime":  lambda m: "[dry run] Runtime: look at the HIGH alerts first.",
     "watcher":  lambda m: "[dry run] Watcher: I compared the agents' answers with my own scan.",
     "approver": lambda m: "DECISION: APPROVE\n[dry run] Canned comment. No AI looked at this code.",
 }

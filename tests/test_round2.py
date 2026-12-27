@@ -4,7 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-import depcheck, github_agent as gh, guardian as g, history, manager as mg, watcher
+import depcheck, github_agent as gh, guardian as g, history, manager as mg, stages, watcher
 from test_manager import BAD, CLEAN, PW, Client, finish, m      # noqa: F401  (m is a fixture)
 
 AWS = "AKIA" + "IOSFODNN7EXAMPLE"
@@ -42,6 +42,7 @@ def osv(fake, monkeypatch):
 @pytest.fixture
 def door(m):
     m.github_door = "d" * 32
+    m.change_person("boss", "ann", {"do": "github", "value": "ann-gh"})
     def call(path, body=None):
         code, data, _ = m.handle("GET" if body is None else "POST", path, {"Authorization": "Bearer " + m.github_door}, json.dumps(body or {}).encode())
         assert code == 200, data

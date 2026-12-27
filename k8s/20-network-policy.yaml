@@ -45,7 +45,7 @@ spec:
         - port: 443
           protocol: TCP
 ---
-# The dashboard, the Watcher and the GitHub agent may call the Manager...
+# The dashboard, the Watcher, the GitHub agent and the Runtime agent may call the Manager...
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -56,7 +56,7 @@ spec:
     matchExpressions:
       - key: app
         operator: In
-        values: [guardian-web, guardian-watcher, guardian-github]
+        values: [guardian-web, guardian-watcher, guardian-github, guardian-runtime]
   policyTypes: [Egress]
   egress:
     - to:
@@ -84,7 +84,25 @@ spec:
             matchExpressions:
               - key: app
                 operator: In
-                values: [guardian-web, guardian-watcher, guardian-github]
+                values: [guardian-web, guardian-watcher, guardian-github, guardian-runtime]
       ports:
         - port: 8001
+          protocol: TCP
+---
+# The Runtime agent may talk to Kubernetes itself (its address differs per cluster, so only the port is fixed).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: runtime-to-kubernetes
+  namespace: guardian
+spec:
+  podSelector:
+    matchLabels:
+      app: guardian-runtime
+  policyTypes: [Egress]
+  egress:
+    - ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
           protocol: TCP

@@ -49,18 +49,19 @@ bash scripts/k8s-down.sh                                 # remove everything
 
 **By hand** (these also work in PowerShell):
 ```
-docker build -t pipeline-guardian:2.2.0 -f Dockerfile .
-docker build -t pipeline-guardian-web:2.2.0 -f Dockerfile.web .
+docker build -t pipeline-guardian:2.3.0 -f Dockerfile .
+docker build -t pipeline-guardian-web:2.3.0 -f Dockerfile.web .
 kubectl apply -f k8s/00-namespace.yaml
 kubectl -n guardian create secret generic guardian-internal "--from-literal=token=$([guid]::NewGuid())$([guid]::NewGuid())"
 kubectl -n guardian create secret generic guardian-github-door "--from-literal=token=$([guid]::NewGuid())$([guid]::NewGuid())"
+kubectl -n guardian create secret generic guardian-runtime-door "--from-literal=token=$([guid]::NewGuid())$([guid]::NewGuid())"
 kubectl -n guardian create secret generic guardian-ai --from-env-file=.env
 kubectl apply -f k8s/
 kubectl -n guardian get pods
 kubectl -n guardian logs deployment/guardian-manager
 kubectl -n guardian port-forward service/guardian-web 8000:80
 ```
-The `guardian-internal` and `guardian-github-door` lines are for PowerShell. They make random passwords that the Watcher and the GitHub agent use to talk to the Manager.
+The `guardian-internal`, `guardian-github-door` and `guardian-runtime-door` lines are for PowerShell. They make random passwords that the Watcher, the GitHub agent and the Runtime agent use to talk to the Manager.
 The `guardian-ai` line is only for real AI runs: skip it for practice mode. Write the values in `.env` without quotes.
 
 Open http://localhost:8000 and create the admin account with the setup code from the Manager's log.
@@ -81,6 +82,7 @@ A Job marked **Failed** normally means the Guardian said BLOCK.
 | `k8s/40-manager.yaml` | Manager: 1 copy, with a disk for its records |
 | `k8s/50-watcher.yaml` | Watcher: checks the other agents |
 | `k8s/60-github.yaml` | GitHub agent: Pull Requests and repo downloads. No AI key |
+| `k8s/70-runtime.yaml` | Runtime agent: may only read the list of pods. No AI key |
 | `k8s/jobs/scan-job.yaml` | One scan: fetch the repo, then check it |
 
 ### Pull Requests, old secrets and libraries
@@ -102,6 +104,22 @@ Without a token, the results are only on the dashboard. The Guardian never merge
 
 `.github/workflows/guardian.yml` also runs the plain scan on every Pull Request inside GitHub, without AI or keys, so there is a check even when your cluster is off.
 
+### An agent for every step of the pipeline
+
+| Step | Agents | What they do |
+|---|---|---|
+| Plan | Threat | Lists what an attacker would look at first |
+| Code | Triage, Reviewer, Fixer, Secrets | Find and fix unsafe code, find old secrets |
+| Pull request | GitHub, Approver | Pick up Pull Requests, suggest a decision |
+| Build | Dependency | Known holes in libraries |
+| Test | Test | Suggests which tests are missing |
+| Package | Image | Old base images, passwords baked into images |
+| Deploy | Deploy | Public services, missing HTTPS, roles that allow everything |
+| Run | Runtime | Crashing, privileged or outdated apps in the cluster |
+| All steps | Manager, Watcher | Run the others, and check them |
+
+The Threat, Test, Image and Deploy agents give advice. Their HIGH findings also stop a normal approval. The Image agent reads the Dockerfile: it does not open the finished image, so a scanner such as Trivy is still useful for that.
+
 ### Who decides
 
 1. The **Manager** sends the code through Triage, Reviewer, Fixer and Approver, retries an agent that fails, and writes a summary.
@@ -111,14 +129,23 @@ Without a token, the results are only on the dashboard. The Guardian never merge
 Roles: **developer** sends code and sees only their own checks, **approver** also decides, **admin** also adds people.
 Every step goes into a log where each line holds the fingerprint of the line before, so a line changed in the middle shows up. **History** can be exported for Excel, and each check as a report.
 
-Limit: a person who approves their own Pull Request is not stopped, because GitHub names and dashboard names are not linked yet.
+### Using it with a team
 
-Before a team uses it: set `GUARDIAN_ALLOW_SELF_APPROVAL` to `"false"`, and put HTTPS in front of the dashboard.
+- **Company mode** (Settings page): nobody may approve their own code. Pull Requests are matched by the GitHub name on the People page.
+- **Backups:** made every day on a second disk, newest 14 kept. Download one from the Settings page now and then. To go back to one, set `GUARDIAN_RESTORE` to its file name on the Manager (`kubectl -n guardian set env deployment/guardian-manager GUARDIAN_RESTORE=guardian-....db`). The database from before is kept too.
+- **HTTPS:** give the dashboard a certificate and it only accepts HTTPS, on port 443 of the service:
+  ```
+  kubectl -n guardian create secret tls guardian-tls --cert=tls.crt --key=tls.key
+  kubectl -n guardian rollout restart deployment/guardian-web
+  ```
+  Use a certificate from your company or from Let's Encrypt. Browsers warn about a home-made one.
+- **AI key:** use one that your company owns.
+
 The Manager's disk holds the submitted code, so treat it as private.
 
-If a pod shows `ErrImagePull` or `ImagePullBackOff`, the cluster cannot see your local images. For kind, run `kind load docker-image pipeline-guardian:2.2.0 pipeline-guardian-web:2.2.0`.
+If a pod shows `ErrImagePull` or `ImagePullBackOff`, the cluster cannot see your local images. For kind, run `kind load docker-image pipeline-guardian:2.3.0 pipeline-guardian-web:2.3.0`.
 
-The dashboard has a sign-in but no HTTPS. Do not open it to a network without adding HTTPS first.
+The dashboard uses plain HTTP until you add a certificate. Do not open it to a network without one.
 
 ## Tests
 

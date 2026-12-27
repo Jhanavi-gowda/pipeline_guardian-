@@ -1,0 +1,112 @@
+# The disk where the Manager keeps people, checks, decisions and the log. It survives when pods die.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: guardian-data
+  namespace: guardian
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# The Manager: runs the agents, keeps the records, and takes the human's decision.
+# Only ONE copy, because two must never write to the same database.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: guardian-manager
+  namespace: guardian
+  labels:
+    app: guardian-manager
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate                 # stop the old one before starting the new one
+  selector:
+    matchLabels:
+      app: guardian-manager
+  template:
+    metadata:
+      labels:
+        app: guardian-manager
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: manager
+          image: pipeline-guardian-web:2.1.0
+          imagePullPolicy: IfNotPresent
+          args: ["/app/manager.py"]
+          ports:
+            - name: http
+              containerPort: 8001
+          envFrom:
+            - configMapRef:
+                name: guardian-config
+            - secretRef:
+                name: guardian-ai
+                optional: true                # no key yet? it still starts, in practice mode
+          env:
+            - name: GUARDIAN_INTERNAL_TOKEN   # needed: the pod waits until you create this Secret
+              valueFrom:
+                secretKeyRef:
+                  name: guardian-internal
+                  key: token
+            - name: PORT
+              value: "8001"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: data
+          persistentVolumeClaim:
+            claimName: guardian-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: guardian-manager
+  namespace: guardian
+spec:
+  selector:
+    app: guardian-manager
+  ports:
+    - name: http
+      port: 8001
+      targetPort: http

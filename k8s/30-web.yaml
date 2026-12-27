@@ -1,4 +1,5 @@
 # The dashboard: two copies, so one can restart while the other keeps working.
+# It keeps nothing itself and has no AI key. It passes every request to the Manager.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -17,7 +18,7 @@ spec:
         app: guardian-web
     spec:
       automountServiceAccountToken: false     # the app never talks to Kubernetes, so give it no key to it
-      terminationGracePeriodSeconds: 60       # let a running scan finish
+      terminationGracePeriodSeconds: 30       # let open requests finish
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -26,7 +27,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: web
-          image: pipeline-guardian-web:2.0.0
+          image: pipeline-guardian-web:2.1.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -34,9 +35,6 @@ spec:
           envFrom:
             - configMapRef:
                 name: guardian-config
-            - secretRef:
-                name: guardian-ai
-                optional: true                # no key yet? it still starts, in practice mode
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -63,7 +61,7 @@ spec:
               memory: 128Mi
             limits:
               cpu: "1"
-              memory: 512Mi
+              memory: 256Mi
       volumes:
         - name: tmp
           emptyDir:

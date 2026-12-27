@@ -72,6 +72,11 @@ def test_python_secret_in_capitals():
     assert "HARDCODED-SECRET" in rules("a.py", 'DB_PASSWORD = "hunter2"\n')
     assert rules("a.py", 'DB_PASSWORD = os.environ["DB_PASSWORD"]\n') == set()
 
+def test_sql_rule():
+    for bad in ('db.execute("SELECT " + name)', "db.execute(query + name)", 'db.execute(f"SELECT {name}")', 'db.execute("SELECT %s" % name)'):
+        assert "SQL-INJECTION" in rules("a.py", bad), bad
+    assert rules("a.py", 'db.execute("SELECT ?", (now + 5,))') == set()
+
 def test_k8s_rules():
     bad = (ROOT / "sample_app/k8s/deployment.yaml").read_text()
     assert rules("d.yaml", bad) == {"K8S-PRIVILEGED", "K8S-IMAGE-LATEST", "K8S-SECRET-IN-ENV", "K8S-RUNS-AS-ROOT", "K8S-NO-LIMITS"}
@@ -83,7 +88,7 @@ def test_our_own_files_pass():
     for folder in ("k8s", "scripts"):
         files.update({f"{folder}/{n}": t for n, t in g.load_folder(ROOT / folder).items()})
     files.update({p.name: p.read_text() for p in ROOT.glob("Dockerfile*")})
-    files["server.py"] = (ROOT / "server.py").read_text()
+    files.update({n: (ROOT / n).read_text() for n in ("server.py", "manager.py", "watcher.py")})
     assert len(files) >= 12
     assert g.scan(files) == []
 

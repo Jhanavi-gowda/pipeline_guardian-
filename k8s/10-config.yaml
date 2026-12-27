@@ -1,4 +1,5 @@
-# Plain settings. The AI key is NOT here: it goes in a Secret made from your .env file (see README).
+# Plain settings. Secrets are NOT here (see README): the AI key goes in "guardian-ai",
+# and the password the Watcher uses to talk to the Manager goes in "guardian-internal".
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,4 +7,6 @@ metadata:
   namespace: guardian
 data:
   GUARDIAN_MODEL: glm-4.7-flash
-  GUARDIAN_DRY_RUN: auto        # auto = use the AI if a key is set, otherwise practice mode
+  GUARDIAN_DRY_RUN: auto                  # for scan Jobs. auto = use the AI if a key is set
+  MANAGER_URL: http://guardian-manager:8001
+  GUARDIAN_ALLOW_SELF_APPROVAL: "true"    # "true" is only for trying it alone. In a team, set "false".

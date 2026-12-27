@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION=2.0.0
+VERSION=2.1.0
 IMAGES=("pipeline-guardian:$VERSION" "pipeline-guardian-web:$VERSION")
 
 context="$(kubectl config current-context)"
@@ -19,7 +19,13 @@ case "$context" in
   minikube) for image in "${IMAGES[@]}"; do minikube image load "$image"; done ;;
 esac
 
-kubectl apply -f k8s/
+kubectl apply -f k8s/00-namespace.yaml
+
+# A random password that only the Manager and the Watcher share. Made once, then kept.
+if ! kubectl -n guardian get secret guardian-internal >/dev/null 2>&1; then
+  token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  kubectl -n guardian create secret generic guardian-internal --from-literal=token="$token"
+fi
 
 # Put the AI key in a Secret if there is a .env file. The key is never printed.
 if [[ -f .env ]]; then
@@ -30,10 +36,15 @@ else
 fi
 
 # Restart so the pods pick up a rebuilt image or a changed key.
-kubectl -n guardian rollout restart deployment/guardian-web
-kubectl -n guardian rollout status deployment/guardian-web --timeout=180s
+kubectl apply -f k8s/
+kubectl -n guardian rollout restart deployment
+for name in guardian-manager guardian-watcher guardian-web; do
+  kubectl -n guardian rollout status "deployment/$name" --timeout=180s
+done
 
 echo
 echo "Ready. Open the dashboard with:"
 echo "  kubectl -n guardian port-forward service/guardian-web 8000:80"
 echo "then visit http://localhost:8000"
+echo "The first time, get the setup code with:"
+echo "  kubectl -n guardian logs deployment/guardian-manager"

@@ -1,19 +1,19 @@
-# Default: nobody can call our pods.
-# The dashboard has no login, so the only way in is "kubectl port-forward" from your own machine.
+# Default: nobody can call our pods and our pods can call nobody. Then open only what is needed.
+# (Not every cluster enforces these rules. Docker Desktop's kubeadm cluster does not, kind and most cloud clusters can.)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: deny-all-incoming
+  name: deny-all
   namespace: guardian
 spec:
   podSelector: {}
   policyTypes: [Ingress, Egress]
 ---
-# Our pods may only look up names (DNS) and make HTTPS calls (GitHub and the AI API).
+# Everyone may look up names (DNS).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-dns-and-https-out
+  name: allow-dns
   namespace: guardian
 spec:
   podSelector: {}
@@ -24,5 +24,66 @@ spec:
           protocol: UDP
         - port: 53
           protocol: TCP
+---
+# Only these may use the internet, and only HTTPS: the AI callers, and the scan Job (GitHub).
+# If your AI address uses another port, add it here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-https-out
+  namespace: guardian
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: [guardian-manager, guardian-watcher, guardian-scan]
+  policyTypes: [Egress]
+  egress:
+    - ports:
         - port: 443
+          protocol: TCP
+---
+# The dashboard and the Watcher may call the Manager...
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-calls-to-manager
+  namespace: guardian
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: [guardian-web, guardian-watcher]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: guardian-manager
+      ports:
+        - port: 8001
+          protocol: TCP
+---
+# ...and the Manager accepts calls only from them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: manager-accepts
+  namespace: guardian
+spec:
+  podSelector:
+    matchLabels:
+      app: guardian-manager
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [guardian-web, guardian-watcher]
+      ports:
+        - port: 8001
           protocol: TCP

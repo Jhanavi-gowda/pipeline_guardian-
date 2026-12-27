@@ -1,0 +1,62 @@
+# The Watcher: checks the other agents with its own scan. If it is down, nothing can be approved.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: guardian-watcher
+  namespace: guardian
+  labels:
+    app: guardian-watcher
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: guardian-watcher
+  template:
+    metadata:
+      labels:
+        app: guardian-watcher
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: watcher
+          image: pipeline-guardian-web:2.1.0
+          imagePullPolicy: IfNotPresent
+          args: ["/app/watcher.py"]
+          envFrom:
+            - configMapRef:
+                name: guardian-config
+            - secretRef:
+                name: guardian-ai
+                optional: true                # no key yet? it still starts, in practice mode
+          env:
+            - name: GUARDIAN_INTERNAL_TOKEN   # needed: the pod waits until you create this Secret
+              valueFrom:
+                secretKeyRef:
+                  name: guardian-internal
+                  key: token
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

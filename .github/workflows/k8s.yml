@@ -28,10 +28,20 @@ jobs:
         run: kind create cluster --name guardian --wait 120s
       - name: Install the Guardian
         run: bash scripts/k8s-up.sh
-      - name: Dashboard answers
+      - name: Use it like a person would
         run: |
           kubectl -n guardian port-forward service/guardian-web 8000:80 &
           curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://localhost:8000/healthz
+          code="$(kubectl -n guardian logs deployment/guardian-manager | sed -n 's/.*admin account: //p')"
+          python scripts/smoke_test.py http://localhost:8000 "$code"
+      - name: Kill the Manager. Its records must survive
+        run: |
+          kubectl -n guardian delete pod -l app=guardian-manager
+          kubectl -n guardian rollout status deployment/guardian-manager --timeout=120s
+          kubectl -n guardian port-forward service/guardian-web 8010:80 &
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://localhost:8010/healthz
+          sleep 5
+          python scripts/smoke_test.py http://localhost:8010 --after-restart
       - name: A scan of the unsafe sample app must be blocked
         env:
           REPO: https://github.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}
@@ -47,3 +57,4 @@ jobs:
         run: |
           kubectl -n guardian get all
           kubectl -n guardian describe pods
+          kubectl -n guardian logs deployment/guardian-watcher --tail=30

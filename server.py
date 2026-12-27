@@ -1,111 +1,49 @@
-"""Pipeline Guardian web app. Run it, open http://localhost:8000, drop files in, watch the agents work.
-No new libraries: only Python's built-in http.server plus guardian.py."""
-import io, json, os, re, signal, pathlib, threading, contextlib, datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import guardian
+"""The dashboard.
+On Kubernetes it only shows the page and passes requests to the Manager pod (MANAGER_URL).
+On your own computer, "python server.py" runs the dashboard, Manager and Watcher together."""
+import json, os, pathlib, threading, time, urllib.error, urllib.request
+import guardian, manager
 
-HERE = pathlib.Path(__file__).parent
-MAX_BODY = 1_000_000          # 1 MB per request
-MAX_FILES = 40
-LOCK = threading.Lock()       # guardian keeps global state, so one run at a time
+PAGE = pathlib.Path(__file__).parent / "index.html"
 
-def clean_files(raw):
-    """Keep only safe file names and text content. Nothing is ever written to disk."""
-    out = {}
-    for name, text in (raw or {}).items():
-        name = str(name).replace("\\", "/").lstrip("/")
-        if ".." in name.split("/") or not isinstance(text, str) or not guardian.is_wanted(name, text):
-            continue
-        out[name[:200]] = text
-        if len(out) >= MAX_FILES:
-            break
-    return out
-
-def run(files, dry, strict):
-    with LOCK:
-        guardian.AUDIT.clear()
-        guardian.DRY_RUN = dry
-        log = io.StringIO()
-        with contextlib.redirect_stdout(log):
-            r = guardian.run_pipeline(files)
-        decision = "APPROVE" if r["verdict"].startswith("DECISION: APPROVE") else "BLOCK"
-        dismissed = len(re.findall(r"FALSE ALARM", r["review"], re.I))
-        strict_hit = bool(strict and r["before"] and decision == "APPROVE")
-        if strict_hit:
-            decision = "BLOCK"
-        guardian.audit("web_run", decision=decision, findings=len(r["before"]), strict=strict, dry=dry)
-        changed = {n: t for n, t in r["fixed"].items() if t != files.get(n)}
-        return {
-            "decision": decision, "strict_blocked": strict_hit, "dry_run": dry,
-            "before": r["before"], "after": r["after"], "injection": r["injection"],
-            "verdict": r["verdict"], "review": r["review"], "ai_dismissed": dismissed,
-            "changed": changed, "audit": list(guardian.AUDIT), "log": log.getvalue(),
-            "when": datetime.datetime.now().isoformat(timespec="seconds"),
-        }
-
-class H(BaseHTTPRequestHandler):
-    def _send(self, code, body, ctype="application/json"):
-        data = body if isinstance(body, bytes) else body.encode()
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(data)
-
-    def do_GET(self):
-        if self.path == "/":
-            self._send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
-        elif self.path == "/healthz":      # Kubernetes asks this to see if the app is alive
-            self._send(200, json.dumps({"ok": True}))
-        elif self.path == "/sample":
-            root = HERE / "sample_app"
-            files = guardian.load_folder(root) if root.exists() else {}
-            self._send(200, json.dumps(files))
-        else:
-            self._send(404, json.dumps({"error": "not found"}))
-
-    def do_POST(self):
-        if self.path != "/run":
-            return self._send(404, json.dumps({"error": "not found"}))
+def pass_on(url):
+    """Send /api requests to the Manager. Its /internal door is never reachable from here."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    def answer(method, path, headers, body):
+        if path == "/healthz":
+            return 200, {"ok": True}, None
+        if not path.startswith("/api/"):
+            return 404, {"error": "Not found."}, None
+        send = {k: headers[k] for k in ("Cookie", "Content-Type", "X-Guardian") if headers.get(k)}
+        req = urllib.request.Request(url + path, data=body if method == "POST" else None, headers=send, method=method)
         try:
-            n = int(self.headers.get("Content-Length", 0))
-        except ValueError:
-            n = -1
-        if n < 0:
-            return self._send(400, json.dumps({"error": "bad Content-Length"}))
-        if n > MAX_BODY:
-            return self._send(413, json.dumps({"error": "too big (max 1 MB)"}))
-        try:
-            req = json.loads(self.rfile.read(n))
-        except ValueError:
-            return self._send(400, json.dumps({"error": "the request is not valid JSON"}))
-        if not isinstance(req, dict) or not isinstance(req.get("files"), dict):
-            return self._send(400, json.dumps({"error": 'send {"files": {name: text}}'}))
-        if not req.get("dry", True) and not (os.environ.get("OPENAI_KEY") and os.environ.get("OPENAI_BASE_URL")):
-            return self._send(400, json.dumps({"error": "No AI key is set on the server. Tick Practice mode, or add the key."}))
-        try:
-            files = clean_files(req["files"])
-            if not files:
-                return self._send(400, json.dumps({"error": "no bash, Python, YAML, Terraform or Dockerfile files"}))
-            res = run(files, bool(req.get("dry", True)), bool(req.get("strict", True)))
-            self._send(200, json.dumps(res))
-        except Exception as e:
-            self._send(500, json.dumps({"error": f"{type(e).__name__}: {e}"}))
+            with opener.open(req, timeout=25) as r:
+                return r.status, json.load(r), r.headers.get("Set-Cookie")
+        except urllib.error.HTTPError as e:
+            return e.code, json.load(e), None
+        except (OSError, ValueError):
+            return 503, {"error": "The Manager is not answering yet. Try again in a moment."}, None
+    return answer
 
-    def log_message(self, *a):
-        pass
+def all_in_one():
+    """For your own computer: no Kubernetes needed."""
+    import watcher
+    os.environ.setdefault("GUARDIAN_ALLOW_SELF_APPROVAL", "true")
+    m = manager.from_env()
+    def watch():
+        while True:
+            run = m.next_to_watch()
+            if run:
+                with manager.AI_LOCK:
+                    guardian.DRY_RUN = run["practice"]
+                    answer = watcher.report(run)
+                m.watched(run["id"], answer)
+            time.sleep(1)
+    for job in (m.work_forever, watch):
+        threading.Thread(target=job, daemon=True).start()
+    return lambda method, path, headers, body: (m.handle(method, path, headers, body) if not path.startswith("/internal")
+                                                else (404, {"error": "Not found."}, None))
 
 if __name__ == "__main__":
-    host = os.environ.get("HOST", "127.0.0.1")     # containers set HOST=0.0.0.0
-    port = int(os.environ.get("PORT", "8000"))
-    ThreadingHTTPServer.daemon_threads = False     # let a running scan finish before we stop
-    srv = ThreadingHTTPServer((host, port), H)
-    # Kubernetes stops a pod with SIGTERM. Without this, it would wait and then kill us.
-    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown).start())
-    print(f"Guardian web app on http://localhost:{port}  (Ctrl+C to stop)", flush=True)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    srv.server_close()
+    url = os.environ.get("MANAGER_URL", "").rstrip("/")
+    manager.serve(manager.make_handler(pass_on(url) if url else all_in_one(), PAGE), int(os.environ.get("PORT", "8000")), "Guardian dashboard")

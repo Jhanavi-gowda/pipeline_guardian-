@@ -2,101 +2,136 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pipeline Guardian</title>
 <style>
-:root{--bg:#F5F7FA;--panel:#fff;--fg:#14213D;--mut:#5B6B80;--line:#D5DCE6;--acc:#0F766E;--bad:#B91C1C;--warn:#B45309;--ok:#047857}
-@media(prefers-color-scheme:dark){:root{--bg:#0F1B2D;--panel:#16263D;--fg:#E8EEF5;--mut:#9FB0C4;--line:#2A3D57;--acc:#2DD4BF;--bad:#F87171;--warn:#F59E0B;--ok:#34D399}}
+:root{--bg:#F5F7FA;--panel:#fff;--fg:#14213D;--mut:#5B6B80;--line:#D5DCE6;--acc:#0F766E;--onacc:#fff;--bad:#B91C1C;--warn:#B45309;--ok:#047857}
+@media(prefers-color-scheme:dark){:root{--bg:#0F1B2D;--panel:#16263D;--fg:#E8EEF5;--mut:#9FB0C4;--line:#2A3D57;--acc:#2DD4BF;--onacc:#0F1B2D;--bad:#F87171;--warn:#F59E0B;--ok:#34D399}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,Segoe UI,Arial,sans-serif}
 main{max-width:1100px;margin:0 auto;padding:24px 16px 64px;display:grid;gap:16px}
-h1{margin:0;font-size:28px}h2{margin:0 0 8px;font-size:17px}p{margin:0}.mut{color:var(--mut);font-size:13px}
+h1{margin:0;font-size:26px}h2{margin:0 0 8px;font-size:17px}p{margin:0}.mut{color:var(--mut);font-size:13px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
-.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
-button{font:inherit;padding:8px 16px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--fg);cursor:pointer}
-button.go{background:var(--acc);color:#fff;border-color:var(--acc);font-weight:600}button:disabled{opacity:.5;cursor:wait}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}.push{margin-left:auto}.gap{margin-top:12px}
+button,input,select,textarea{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--fg)}
+button{cursor:pointer}button:disabled{opacity:.5;cursor:not-allowed}
+button.go{background:var(--acc);color:var(--onacc);border-color:var(--acc);font-weight:600}button.no{color:var(--bad);border-color:var(--bad)}
+button.link{border:0;background:none;padding:0;color:var(--acc);text-decoration:underline;text-align:left}
+input[type=checkbox]{padding:0}textarea{width:100%;min-height:64px}:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+nav{display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+nav button{border:0;background:none;border-radius:0;border-bottom:3px solid transparent;color:var(--mut)}
+nav button[aria-current=page]{color:var(--fg);border-color:var(--acc);font-weight:600}
+form.narrow{display:grid;gap:12px;max-width:380px}form label{display:grid;gap:4px}
 #drop{border:2px dashed var(--line);border-radius:12px;padding:22px;text-align:center;color:var(--mut)}#drop.on{border-color:var(--acc)}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
-.tile b{display:block;font-size:34px;line-height:1.1}.tile span{color:var(--mut);font-size:13px}
-.big{font-size:22px;font-weight:700;padding:14px 18px;border-radius:12px;border:2px solid}
-.big.ok{color:var(--ok);border-color:var(--ok)}.big.bad{color:var(--bad);border-color:var(--bad)}
-.alert{border:2px solid var(--bad);color:var(--bad);border-radius:12px;padding:12px 16px;font-weight:600}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.tiles b{display:block;font-size:30px;line-height:1.1}
+.steps{display:flex;gap:8px;flex-wrap:wrap}.steps span{border:1px solid var(--line);border-radius:99px;padding:3px 12px;color:var(--mut);font-size:13px}
+.steps .done{color:var(--ok);border-color:var(--ok)}.steps .now{color:var(--fg);border-color:var(--acc);font-weight:600}.steps .bad{color:var(--bad);border-color:var(--bad)}
+.box{border:2px solid var(--line);border-radius:12px;padding:12px 16px}.box.bad{border-color:var(--bad)}.box.ok{border-color:var(--ok)}
 table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;color:var(--mut);padding:6px 8px;border-bottom:1px solid var(--line)}
-td{padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
-.pill{border:1px solid var(--line);border-radius:99px;padding:1px 9px;white-space:nowrap}.HIGH{color:var(--bad)}.MEDIUM{color:var(--warn)}
-pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.5 ui-monospace,Consolas,monospace;max-height:320px;overflow:auto;background:var(--bg);border-radius:8px;padding:10px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:16px}
-#out{display:grid;gap:16px}#out.hidden,.hidden{display:none}label{display:flex;gap:6px;align-items:center}
-.scroll{overflow-x:auto}
+td{padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}.scroll{overflow-x:auto}
+.pill{border:1px solid;border-radius:99px;padding:1px 9px;white-space:nowrap;font-size:13px;color:var(--mut)}
+.pill.HIGH,.pill.rejected,.pill.failed,.t-bad{color:var(--bad)}.pill.MEDIUM,.pill.waiting{color:var(--warn)}.pill.approved,.t-ok{color:var(--ok)}
+pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.5 ui-monospace,Consolas,monospace;max-height:360px;overflow:auto;background:var(--bg);border-radius:8px;padding:10px}
+.add{color:var(--ok)}.del{color:var(--bad)}ul{margin:4px 0 0;padding-left:20px}summary{cursor:pointer;font-weight:600}
+#msg{color:var(--bad);font-weight:600}#msg:empty{display:none}.hidden{display:none!important}label.inline{display:flex;gap:6px;align-items:center}
 </style></head><body><main>
-<header><h1>Pipeline Guardian</h1><p class="mut">Drop pipeline files in. Scanner, Triage, Reviewer, Fixer, Tester and Approver check them. Code makes the final call.</p></header>
-
-<section class="card">
-  <div id="drop">Drop files here (.sh .py .yml .tf Dockerfile, Kubernetes YAML), or use the buttons
-    <div class="row" style="justify-content:center;margin-top:10px">
-      <button id="pick">Choose files</button><button id="sample">Load sample app</button>
-    </div>
-    <input id="fi" type="file" multiple class="hidden">
-  </div>
-  <p class="mut" id="loaded" style="margin-top:10px">No files loaded.</p>
-  <div class="row" style="margin-top:10px">
-    <label><input type="checkbox" id="dry" checked> Practice mode (no AI calls, free)</label>
-    <label><input type="checkbox" id="strict" checked> Strict mode (block if any finding)</label>
-    <button class="go" id="run" disabled>Run the Guardian</button>
-    <span class="mut" id="status"></span>
-  </div>
-</section>
-
-<div id="out" class="hidden">
-  <div id="inj" class="alert hidden"></div>
-  <div class="row"><div id="dec" class="big"></div><span class="mut" id="decnote"></span></div>
-  <div class="tiles">
-    <div class="card tile"><b id="t1">0</b><span>Findings by scanner</span></div>
-    <div class="card tile"><b id="t2">0</b><span>High severity</span></div>
-    <div class="card tile"><b id="t3">0</b><span>Left after the fix</span></div>
-    <div class="card tile"><b id="t4">0</b><span>Called false alarm by the AI</span></div>
-    <div class="card tile"><b id="t5">0</b><span>Injection attempts caught</span></div>
-  </div>
-  <div class="card" id="humancard"><h2>Human approval</h2>
-    <p class="mut">The agents cannot merge alone. A person decides.</p>
-    <div class="row" style="margin-top:8px"><button id="yes">Approve merge</button><button id="no">Reject</button><span id="hres"></span></div></div>
-  <section class="card"><h2>Findings</h2><div class="scroll"><table><thead><tr><th>Rule</th><th>File</th><th>Line</th><th>Severity</th><th>Message</th></tr></thead><tbody id="fb"></tbody></table></div></section>
-  <div class="grid">
-    <section class="card"><h2>Approver says</h2><pre id="verdict"></pre></section>
-    <section class="card"><h2>Reviewer says</h2><pre id="review"></pre></section>
-  </div>
-  <section class="card"><h2>Fixed files (suggestion only, nothing is saved)</h2><div id="fixed"></div></section>
-  <section class="card"><h2>Audit log</h2><pre id="audit"></pre><div class="row" style="margin-top:8px"><button id="dl">Download report (.json)</button></div></section>
-</div>
+<header class="row"><div><h1>Pipeline Guardian</h1><p class="mut">Agents check the code. The Watcher checks the agents. A person decides.</p></div>
+  <span id="who" class="mut push"></span><button id="out" class="hidden">Sign out</button></header>
+<nav id="nav" class="hidden"></nav>
+<p id="msg" role="alert"></p>
+<div id="view" style="display:grid;gap:16px"></div>
+<noscript>This page needs JavaScript.</noscript>
 <script>
-const $=id=>document.getElementById(id);let files={},last=null;
+const $=id=>document.getElementById(id);let me=null,files={},timer=null,page='',seq=0;
+// el('div',{class:'x',onclick:f},child,...): text is always added as text, never as HTML
+function el(tag,props={},...kids){const e=document.createElement(tag);
+  for(const[k,v]of Object.entries(props)){if(v==null||v===false)continue;if(k.startsWith('on'))e[k]=v;else if(k in e&&typeof v==='boolean')e[k]=v;else e.setAttribute(k,v)}
+  e.append(...kids.flat().filter(k=>k!=null&&k!==false));return e}
+const card=(title,...k)=>el('section',{class:'card'},title&&el('h2',{},title),...k);
+const pill=(t,c)=>el('span',{class:'pill '+(c||t)},t);
+const table=(heads,rows)=>el('div',{class:'scroll'},el('table',{},el('thead',{},el('tr',{},heads.map(h=>el('th',{},h)))),el('tbody',{},rows.map(r=>el('tr',{},r.map(c=>el('td',{},c??'')))))));
+const STATUS={queued:'in the queue',running:'agents working',watching:'Watcher checking',waiting:'waiting for a person',approved:'approved',rejected:'rejected',failed:'failed'};
+const when=t=>t?new Date(t).toLocaleString():'';
+async function api(path,body){
+  const r=await fetch('/api/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Guardian':'1'},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({error:'The server sent something unexpected.'}));
+  if(!r.ok){const e=new Error(j.error||'Error '+r.status);e.code=r.status;throw e}return j}
+function show(...k){$('view').replaceChildren(...k.filter(Boolean))}
+const say=t=>{$('msg').textContent=t||''};
+async function attempt(f){say('');try{await f()}catch(e){if(e.code===401&&me&&me.user){await start()}say(e.message)}}
+
+const PAGES={check:['Check code',checkPage],approvals:['Approvals',()=>listPage(true)],history:['History',()=>listPage(false)],agents:['Agents',agentsPage],log:['Log',logPage],people:['People',peoplePage]};
+function go(name,arg){clearTimeout(timer);seq++;page=name;say('');
+  for(const b of $('nav').children)b.dataset.p===name?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current');
+  attempt(()=>name==='run'?runPage(arg):PAGES[name][1]())}
+async function start(){
+  clearTimeout(timer);seq++;me=await api('me');const u=me.user;$('nav').classList.toggle('hidden',!u);$('out').classList.toggle('hidden',!u);
+  $('who').textContent=u?u.name+' ('+u.role+')':'';
+  if(!u)return me.setup_needed?setupPage():loginPage();
+  const names=['check',...(u.role!=='developer'?['approvals']:[]),'history','agents',...(u.role!=='developer'?['log']:[]),...(u.role==='admin'?['people']:[])];
+  $('nav').replaceChildren(...names.map(n=>el('button',{'data-p':n,onclick:()=>go(n)},PAGES[n][0])));go('check')}
+$('out').onclick=()=>attempt(async()=>{await api('logout',{});files={};await start()});
+
+function personForm(fields,button,done){
+  const f=el('form',{class:'narrow'},fields.map(([n,label,type,ac])=>el('label',{},label,type==='role'?el('select',{name:n},el('option',{value:'developer'},'developer: can submit code'),el('option',{value:'approver'},'approver: can also decide'),el('option',{value:'admin'},'admin: can also add people')):el('input',{name:n,type:type||'text',required:true,autocomplete:ac||'off'}))),el('button',{class:'go'},button));
+  f.onsubmit=e=>{e.preventDefault();const b=f.querySelector('button');b.disabled=true;attempt(()=>done(Object.fromEntries(new FormData(f)))).finally(()=>b.disabled=false)};return f}
+function setupPage(){show(card('First start: create the admin account',el('p',{class:'mut'},'The setup code is printed in the Manager\'s log. On Kubernetes, run:'),
+  el('pre',{},'kubectl -n guardian logs deployment/guardian-manager'),el('div',{class:'gap'},
+  personForm([['code','Setup code'],['name','Your name (small letters, no spaces)','text','username'],['password','New password (10 characters or more)','password','new-password']],'Create admin account',async d=>{await api('setup',d);await start()}))))}
+function loginPage(){show(card('Sign in',personForm([['name','Name','text','username'],['password','Password','password','current-password']],'Sign in',async d=>{await api('login',d);await start()})))}
+
 const OK=/(\.(py|ya?ml|tf|sh|bash)|Dockerfile([.-][\w.-]+)?)$/i;
-function show(){const n=Object.keys(files).length;$('loaded').textContent=n?n+' file(s): '+Object.keys(files).join(', '):'No files loaded.';$('run').disabled=!n}
-async function add(list){for(const f of list){const t=await f.text();if(OK.test(f.name)||(!f.name.includes('.')&&t.startsWith('#!')))files[f.webkitRelativePath||f.name]=t}show()}
-$('pick').onclick=()=>$('fi').click();$('fi').onchange=e=>add(e.target.files);
-$('sample').onclick=async()=>{const r=await fetch('/sample');files=await r.json();show()};
-const d=$('drop');d.ondragover=e=>{e.preventDefault();d.classList.add('on')};d.ondragleave=()=>d.classList.remove('on');
-d.ondrop=e=>{e.preventDefault();d.classList.remove('on');add(e.dataTransfer.files)};
-function cell(tr,t,c){const td=document.createElement('td');if(c){const s=document.createElement('span');s.className='pill '+c;s.textContent=t;td.append(s)}else td.textContent=t;tr.append(td)}
-$('run').onclick=async()=>{
-  $('run').disabled=true;$('status').textContent='Agents working...';
-  try{
-    const r=await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({files,dry:$('dry').checked,strict:$('strict').checked})});
-    const j=await r.json();if(j.error)throw new Error(j.error);last=j;render(j);$('status').textContent='Done '+j.when;
-  }catch(e){$('status').textContent='Error: '+e.message}
-  $('run').disabled=false};
-function render(j){
-  $('out').classList.remove('hidden');
-  const ok=j.decision==='APPROVE';$('dec').textContent='FINAL DECISION: '+j.decision;$('dec').className='big '+(ok?'ok':'bad');
-  $('decnote').textContent=(j.dry_run?'Practice mode: AI answers are canned. ':'')+(j.strict_blocked?'Strict mode blocked it because the code had findings.':'');
-  const inj=$('inj');if(j.injection.length){inj.classList.remove('hidden');inj.textContent='Possible prompt injection in: '+j.injection.map(h=>h.file+':'+h.line+' "'+h.text+'"').join(' | ')}else inj.classList.add('hidden');
-  $('t1').textContent=j.before.length;$('t2').textContent=j.before.filter(f=>f.severity==='HIGH').length;
-  $('t3').textContent=j.after.length;$('t4').textContent=j.ai_dismissed;$('t5').textContent=j.injection.length;
-  $('humancard').classList.toggle('hidden',!ok);$('hres').textContent='';
-  const fb=$('fb');fb.replaceChildren();
-  for(const f of j.before){const tr=document.createElement('tr');cell(tr,f.rule);cell(tr,f.file);cell(tr,f.line);cell(tr,f.severity,f.severity);cell(tr,f.message);fb.append(tr)}
-  $('verdict').textContent=j.verdict;$('review').textContent=j.review;
-  const fx=$('fixed');fx.replaceChildren();const names=Object.keys(j.changed);
-  if(!names.length){fx.textContent='No files changed.'}
-  for(const n of names){const h=document.createElement('p');h.className='mut';h.textContent=n;const p=document.createElement('pre');p.textContent=j.changed[n];fx.append(h,p)}
-  $('audit').textContent=j.audit.map(e=>JSON.stringify(e)).join('\n')}
-$('yes').onclick=()=>{$('hres').textContent='Approved by a human (this page only).'};
-$('no').onclick=()=>{$('hres').textContent='Rejected by a human.'};
-$('dl').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(last,null,2)],{type:'application/json'}));a.download='guardian_report.json';a.click()};
+function checkPage(){
+  const loaded=el('p',{class:'mut gap'}),run=el('button',{class:'go'},'Run the agents'),pick=el('input',{type:'file',multiple:true,class:'hidden'}),
+    dry=el('input',{type:'checkbox',id:'dry'}),title=el('input',{placeholder:'What is this change? (optional)',maxlength:100,style:'flex:1;min-width:220px','aria-label':'What is this change?'});
+  dry.checked=true;dry.disabled=!me.ai_ready;
+  const refresh=()=>{const n=Object.keys(files);loaded.textContent=n.length?n.length+' file(s): '+n.join(', '):'No files loaded.';run.disabled=!n.length};
+  const add=async list=>{for(const f of list){const t=await f.text();if(OK.test(f.name)||(!f.name.includes('.')&&t.startsWith('#!')))files[f.webkitRelativePath||f.name]=t}refresh()};
+  pick.onchange=e=>add(e.target.files);
+  const drop=el('div',{id:'drop'},'Drop files here (.sh .py .yml .tf Dockerfile, Kubernetes YAML), or use the buttons',el('div',{class:'row gap',style:'justify-content:center'},
+    el('button',{onclick:()=>pick.click()},'Choose files'),el('button',{id:'sample',onclick:()=>attempt(async()=>{files=await api('sample');title.value='Sample app';refresh()})},'Load sample app'),
+    el('button',{onclick:()=>{files={};refresh()}},'Clear')),pick);
+  drop.ondragover=e=>{e.preventDefault();drop.classList.add('on')};drop.ondragleave=()=>drop.classList.remove('on');
+  drop.ondrop=e=>{e.preventDefault();drop.classList.remove('on');add(e.dataTransfer.files)};
+  run.id='run';run.onclick=()=>{run.disabled=true;attempt(async()=>{const r=await api('runs',{files,practice:dry.checked,title:title.value});files={};go('run',r.id)}).finally(()=>run.disabled=false)};
+  show(card('Check a code change',drop,loaded,el('div',{class:'row gap'},title),el('div',{class:'row gap'},el('label',{class:'inline'},dry,'Practice mode (no AI calls)'),run),
+    el('p',{class:'mut gap'},me.ai_ready?'Untick Practice mode to use the real AI ('+me.model+'). The full text of your files is then sent to that AI service.':'Practice mode only: no AI key is set on the server.')));refresh()}
+
+async function listPage(waiting){const my=seq,{runs}=await api('runs');if(my!==seq)return;const list=waiting?runs.filter(r=>r.status==='waiting'):runs;
+  show(card(waiting?'Waiting for a person':'All checks',list.length?table(['Run','Change','Sent by','When','Problems found','Left after fix','Status'],list.map(r=>[
+    el('button',{class:'link',onclick:()=>go('run',r.id)},'Open run '+r.id),r.title+(r.practice?' (practice)':''),r.submitter,when(r.created),''+r.found,''+r.left,pill(STATUS[r.status],r.status)])):
+    el('p',{class:'mut'},waiting?'Nothing is waiting. Go to Check code to send something.':'No checks yet.')));
+  if(waiting)timer=setTimeout(()=>{if(my===seq)attempt(()=>listPage(true))},10000)}
+
+async function runPage(id){const my=seq,r=await api('runs/'+id);if(my!==seq)return;
+  const order=['queued','running','watching','waiting'],at=order.indexOf(r.status),ended=at<0,names=['Queue','Agents','Watcher','Person'];
+  const steps=el('div',{class:'steps'},names.map((n,i)=>el('span',{class:r.status==='failed'?(i===0?'done':i===1?'bad':''):ended||i<at?'done':i===at?'now':''},n)));
+  const head=card('Run '+r.id+': '+r.title,el('div',{class:'row'},pill(STATUS[r.status],r.status),el('span',{class:'mut'},'Sent by '+r.submitter+', '+when(r.created)+(r.practice?'. Practice mode: the AI answers are ready-made.':''))),el('div',{class:'gap'},steps));
+  if(r.error){show(head,el('div',{class:'box bad'},'The agents could not finish: '+r.error));return}
+  if(!r.before){show(head,el('p',{class:'mut'},r.status==='queued'?'Waiting for its turn...':'The agents are working. With the real AI this can take a few minutes.'));timer=setTimeout(()=>{if(my===seq)attempt(()=>runPage(id))},1500);return}
+  const parts=[head];
+  if(r.status==='watching'){parts.push(el('p',{class:'mut'},'The agents are done. The Watcher is checking them. If this takes long, the Watcher pod may be down.'));timer=setTimeout(()=>{if(my===seq)attempt(()=>runPage(id))},1500)}
+  if(r.human){const h=r.human;parts.push(el('div',{class:'box '+(h.approved?'ok':'bad')},el('b',{class:h.approved?'t-ok':'t-bad'},(h.approved?'Approved':'Rejected')+' by '+h.by),el('p',{},(h.approved?'Approved: '+h.what+'. ':'')+when(h.when)+(h.reason?'. Reason: '+h.reason:'')),
+    h.exception&&el('p',{class:'t-bad'},'Approved as an exception, with open problems.'),h.approved&&h.own_code&&el('p',{class:'mut'},'This person approved their own code.'),el('p',{class:'mut'},'Fingerprint of the files: '+h.fingerprint.slice(0,16))))}
+  if(r.may_decide){const why=el('textarea',{'aria-label':'Reason',placeholder:r.blockers.length?'Why do you accept this risk? (needed to approve)':'Reason (optional)'});
+    const act=ok=>attempt(async()=>{await api('runs/'+id+'/decision',{approve:ok,reason:why.value});go('run',id)});
+    parts.push(el('section',{class:'card',id:'decide'},el('h2',{},'Your decision'),el('p',{},r.blockers.length?'The Guard says BLOCK:':r.before.length?'The code as sent has '+r.before.length+' problems. Approving accepts only the fixed version below.':'No problems were found in this code.'),
+      r.blockers.length?el('ul',{},r.blockers.map(b=>el('li',{class:'t-bad'},b))):null,el('div',{class:'gap'},why),
+      el('div',{class:'row gap'},el('button',{class:'go',id:'yes',disabled:!r.may_approve,onclick:()=>act(true)},r.blockers.length?'Approve as an exception':'Approve'),el('button',{class:'no',id:'no',onclick:()=>act(false)},'Reject'),
+      !r.may_approve&&el('span',{class:'mut'},r.blockers.length?'Only an admin can approve code with open problems.':'You cannot approve your own code.'))))}
+  parts.push(el('div',{class:'tiles'},[['Problems found',r.before.length],['High severity',r.before.filter(f=>f.severity==='HIGH').length],['Left after the fix',r.after.length],['Watcher alarms',r.watch?r.watch.alarms.length:'...']].map(([t,n])=>el('div',{class:'card'},el('b',{},''+n),el('span',{class:'mut'},t)))));
+  parts.push(card('Manager\'s summary',el('pre',{},r.brief||'No summary.')));
+  if(r.watch)parts.push(card('Watcher\'s report',r.watch.alarms.length?table(['Level','What it saw'],r.watch.alarms.map(a=>[pill(a.level),a.text])):el('p',{class:'t-ok'},'No alarms. The agents\' answers match the Watcher\'s own scan.'),el('pre',{class:'gap'},r.watch.note)));
+  const rows=l=>table(['Rule','File','Line','Severity','What is wrong'],l.map(f=>[f.rule,f.file,f.line?''+f.line:'whole file',pill(f.severity),f.message]));
+  if(r.after.length)parts.push(card('Still there after the fix',rows(r.after)));
+  if(r.before.length)parts.push(card('Problems found in the code as sent',rows(r.before)));
+  const names2=Object.keys(r.changed);
+  if(names2.length)parts.push(card('Suggested fix',el('p',{class:'mut'},'Red lines go out, green lines come in.'),el('pre',{},r.diff.split('\n').map(l=>el('span',{class:/^\+(?!\+\+)/.test(l)?'add':/^-(?!--)/.test(l)?'del':''},l+'\n'))),
+    el('div',{class:'row gap'},names2.map(n=>el('button',{onclick:()=>{const a=el('a',{href:URL.createObjectURL(new Blob([r.changed[n]])),download:n.split('/').pop()});a.click();URL.revokeObjectURL(a.href)}},'Download '+n)))));
+  parts.push(el('details',{class:'card'},el('summary',{},'What each agent said'),['triage','review','verdict'].map(k=>[el('h2',{class:'gap'},{triage:'Triage',review:'Reviewer',verdict:'Approver, after the Guard'}[k]),el('pre',{},r[k])]),el('h2',{class:'gap'},'Agent log'),el('pre',{},r.audit.map(e=>JSON.stringify(e)).join('\n'))));
+  show(...parts)}
+
+async function agentsPage(){const my=seq,a=await api('agents');if(my!==seq)return;const jobs={triage:'Puts the most dangerous problems first',reviewer:'Says real or false alarm',fixer:'Writes the safer code',approver:'Writes the summary and suggests a decision',manager:'Runs the others, retries, briefs the human'};
+  show(card('The team',table(['Agent','Job','Answers','Not needed','Failed tries','Average seconds'],[...a.agents.map(s=>[s.name,jobs[s.name],''+s.answers,''+s.skipped,s.failed?el('span',{class:'t-bad'},''+s.failed):'0',''+s.seconds]),
+    ['watcher','Checks all the others',a.watcher_alive?el('span',{class:'t-ok'},'awake'):el('span',{class:'t-bad'},'not answering'),'','',a.alarms+' alarm(s) raised']]),el('p',{class:'mut gap'},'Counted over the last 50 checks. If the Watcher is not answering, nothing can be approved.')))}
+async function logPage(){const my=seq,l=await api('events');if(my!==seq)return;show(card('Who did what',el('p',{class:l.intact?'t-ok':'t-bad'},l.intact?'The log is complete. No line was changed or removed in the middle.':'WARNING: a line in this log was changed or removed.'),table(['When','Who','What','Detail'],l.events.map(e=>[when(e.time),e.who,e.action,e.detail]))))}
+async function peoplePage(){const my=seq,p=await api('users');if(my!==seq)return;show(card('People',table(['Name','Role','Added'],p.users.map(u=>[u.name,u.role,when(u.created)]))),
+  card('Add a person',personForm([['name','Name (small letters, no spaces)'],['password','First password (10 characters or more)','password','new-password'],['role','Role','role']],'Add person',async d=>{await api('users',d);go('people')})))}
+attempt(start);
 </script></main></body></html>

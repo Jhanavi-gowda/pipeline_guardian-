@@ -33,7 +33,7 @@ python guardian.py sample_app --strict       # --strict: block if the submitted 
 ```
 
 - **LangGraph version:** `pip install -r requirements-lg.txt`, then `python guardian_lg.py sample_app --dry-run`
-- **Web dashboard:** `python server.py`, then open http://localhost:8000
+- **Web dashboard:** `python server.py`, then open http://localhost:8000. The Manager and Watcher run inside it. The setup code is printed in the terminal.
 - **CI:** `.github/workflows/` runs it on every pull request in Docker, and uploads the report, audit log and fixed files.
 
 ## Run it on Kubernetes
@@ -49,17 +49,22 @@ bash scripts/k8s-down.sh                                 # remove everything
 
 **By hand** (these also work in PowerShell):
 ```
-docker build -t pipeline-guardian:2.0.0 -f Dockerfile .
-docker build -t pipeline-guardian-web:2.0.0 -f Dockerfile.web .
-kubectl apply -f k8s/
+docker build -t pipeline-guardian:2.1.0 -f Dockerfile .
+docker build -t pipeline-guardian-web:2.1.0 -f Dockerfile.web .
+kubectl apply -f k8s/00-namespace.yaml
+kubectl -n guardian create secret generic guardian-internal "--from-literal=token=$([guid]::NewGuid())$([guid]::NewGuid())"
 kubectl -n guardian create secret generic guardian-ai --from-env-file=.env
-kubectl -n guardian rollout restart deployment/guardian-web
+kubectl apply -f k8s/
 kubectl -n guardian get pods
+kubectl -n guardian logs deployment/guardian-manager
 kubectl -n guardian port-forward service/guardian-web 8000:80
 ```
-Then open http://localhost:8000. The `create secret` line is only for real AI runs: skip it for practice mode. Write the values in `.env` without quotes.
+The `guardian-internal` line is for PowerShell. It makes a random password that only the Manager and Watcher share.
+The `guardian-ai` line is only for real AI runs: skip it for practice mode. Write the values in `.env` without quotes.
 
-Scan a repo: edit the three `CHANGE ME` values in `k8s/jobs/scan-job.yaml`, then
+Open http://localhost:8000 and create the admin account with the setup code from the Manager's log.
+
+Scan a repo without the dashboard: edit the three `CHANGE ME` values in `k8s/jobs/scan-job.yaml`, then
 ```
 kubectl create -f k8s/jobs/scan-job.yaml
 kubectl -n guardian logs -l app=guardian-scan -c scan --tail=-1 -f
@@ -69,14 +74,28 @@ A Job marked **Failed** normally means the Guardian said BLOCK.
 | File | What it makes |
 |---|---|
 | `k8s/00-namespace.yaml` | A separate area that refuses root or privileged pods |
-| `k8s/10-config.yaml` | Settings: model name and dry-run mode |
-| `k8s/20-network-policy.yaml` | No calls in; only DNS and HTTPS out |
-| `k8s/30-web.yaml` | Dashboard: 2 copies, health checks, one address |
+| `k8s/10-config.yaml` | Settings: model name, self-approval |
+| `k8s/20-network-policy.yaml` | Who may call whom |
+| `k8s/30-web.yaml` | Dashboard: 2 copies, holds no data and no AI key |
+| `k8s/40-manager.yaml` | Manager: 1 copy, with a disk for its records |
+| `k8s/50-watcher.yaml` | Watcher: checks the other agents |
 | `k8s/jobs/scan-job.yaml` | One scan: fetch the repo, then check it |
 
-If a pod shows `ErrImagePull` or `ImagePullBackOff`, the cluster cannot see your local images. For kind, run `kind load docker-image pipeline-guardian:2.0.0 pipeline-guardian-web:2.0.0`.
+### Who decides
 
-The dashboard has no login. Do not expose it with an Ingress or LoadBalancer without adding one.
+1. The **Manager** sends the code through Triage, Reviewer, Fixer and Approver, retries an agent that fails, and writes a summary.
+2. The **Watcher** scans the code again by itself and compares. It raises an alarm if an agent skipped its job or said something untrue. Without its report, nothing can be approved.
+3. A **person** approves or rejects. If problems remain, only an admin can approve, and must write why.
+
+Roles: **developer** sends code and sees only their own checks, **approver** also decides, **admin** also adds people.
+Every step goes into a log where each line holds the fingerprint of the line before, so a line changed in the middle shows up.
+
+Before a team uses it: set `GUARDIAN_ALLOW_SELF_APPROVAL` to `"false"`, and put HTTPS in front of the dashboard.
+The Manager's disk holds the submitted code, so treat it as private.
+
+If a pod shows `ErrImagePull` or `ImagePullBackOff`, the cluster cannot see your local images. For kind, run `kind load docker-image pipeline-guardian:2.1.0 pipeline-guardian-web:2.1.0`.
+
+The dashboard has a sign-in but no HTTPS. Do not open it to a network without adding HTTPS first.
 
 ## Tests
 

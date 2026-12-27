@@ -84,7 +84,7 @@ def reviewer_node(s):
             "FILES:\n" + g.pack_files(s["files"]) + "\n\nRANKED FINDINGS:\n" + s["triage"])}
 
 def fixer_node(s):
-    msg = "ORIGINAL FILES:\n" + g.pack_files(s["files"]) + "\n\nREVIEWER NOTES:\n" + s["review"] + s.get("note", "")
+    msg = "ORIGINAL FILES:\n" + g.pack_files(s["files"]) + "\n\nFINDINGS TO FIX:\n" + g.findings_text(s["before"]) + "\n\nREVIEWER NOTES:\n" + s["review"] + s.get("note", "")
     reply = g.call_llm("fixer", g.FIXER, msg, max_tokens=8000)
     return {"fixed": g.parse_files(reply, s["files"]), "round": s["round"] + 1}
 

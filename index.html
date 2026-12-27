@@ -57,7 +57,13 @@ const say=t=>{$('msg').textContent=t||''};
 async function attempt(f){say('');try{await f()}catch(e){if(e.code===401&&me&&me.user){await start()}say(e.message)}}
 
 const PAGES={check:['Check code',checkPage],approvals:['Approvals',()=>listPage(true)],history:['History',()=>listPage(false)],agents:['Agents',agentsPage],log:['Log',logPage],people:['People',peoplePage]};
-function go(name,arg){clearTimeout(timer);seq++;page=name;say('');
+// Every page has its own address (#approvals, #run/5), so the browser's Back, Forward and Refresh buttons work.
+let moves=0;
+function go(name,arg){const h='#'+name+(arg?'/'+arg:'');if(location.hash===h)open_(name,arg);else{moves++;location.hash=h}}
+function fromAddress(){const[n,a]=location.hash.slice(1).split('/');const known=n==='run'?/^\d+$/.test(a||''):[...$('nav').children].some(b=>b.dataset.p===n);
+  if(known)open_(n,a);else{history.replaceState(null,'','#check');open_('check')}}
+window.onhashchange=()=>{if(me&&me.user)fromAddress()};
+function open_(name,arg){clearTimeout(timer);seq++;page=name;say('');window.scrollTo(0,0);
   for(const b of $('nav').children)b.dataset.p===name?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current');
   attempt(()=>name==='run'?runPage(arg):PAGES[name][1]())}
 async function start(){
@@ -65,8 +71,8 @@ async function start(){
   $('who').textContent=u?u.name+' ('+u.role+')':'';
   if(!u)return me.setup_needed?setupPage():loginPage();
   const names=['check',...(u.role!=='developer'?['approvals']:[]),'history','agents',...(u.role!=='developer'?['log']:[]),...(u.role==='admin'?['people']:[])];
-  $('nav').replaceChildren(...names.map(n=>el('button',{'data-p':n,onclick:()=>go(n)},PAGES[n][0])));go('check')}
-$('out').onclick=()=>attempt(async()=>{await api('logout',{});files={};await start()});
+  $('nav').replaceChildren(...names.map(n=>el('button',{'data-p':n,onclick:()=>go(n)},PAGES[n][0])));fromAddress()}
+$('out').onclick=()=>attempt(async()=>{await api('logout',{});files={};history.replaceState(null,'','#check');await start()});
 
 function personForm(fields,button,done){
   const f=el('form',{class:'narrow'},fields.map(([n,label,type,ac])=>el('label',{},label,type==='role'?el('select',{name:n},el('option',{value:'developer'},'developer: can submit code'),el('option',{value:'approver'},'approver: can also decide'),el('option',{value:'admin'},'admin: can also add people')):el('input',{name:n,type:type||'text',required:true,autocomplete:ac||'off'}))),el('button',{class:'go'},button));
@@ -100,13 +106,16 @@ function repoCard(){const url=el('input',{id:'repo',placeholder:'https://github.
 async function listPage(waiting){const my=seq,{runs}=await api('runs');if(my!==seq)return;const list=waiting?runs.filter(r=>r.status==='waiting'):runs;
   show(card(waiting?'Waiting for a person':'All checks',!waiting&&list.length?el('div',{class:'row',style:'margin-bottom:8px'},el('button',{id:'csv',onclick:()=>attempt(async()=>save(await api('export')))},'Export all (Excel)')):null,list.length?table(['Run','Change','Sent by','When','Problems found','Left after fix','Status'],list.map(r=>[
     el('button',{class:'link',onclick:()=>go('run',r.id)},'Open run '+r.id),r.title+(r.practice?' (practice)':''),r.submitter,when(r.created),''+r.found,''+r.left,pill(STATUS[r.status],r.status)])):
-    el('p',{class:'mut'},waiting?'Nothing is waiting. Go to Check code to send something.':'No checks yet.')));
+    el('p',{class:'mut'},waiting?'Nothing is waiting. Go to Check code to send something.':'No checks yet.')),waiting?decidedCard(runs):null);
   if(waiting)timer=setTimeout(()=>{if(my===seq)attempt(()=>listPage(true))},10000)}
 
+function decidedCard(runs){const done=runs.filter(r=>r.human).sort((a,b)=>b.human.when.localeCompare(a.human.when)).slice(0,10);
+  return card('Already decided (last 10)',done.length?table(['Run','Change','Decision','By','When','Reason'],done.map(r=>[el('button',{class:'link',onclick:()=>go('run',r.id)},'Open run '+r.id),r.title+(r.practice?' (practice)':''),pill(STATUS[r.status],r.status),r.human.by,when(r.human.when),r.human.reason])):el('p',{class:'mut'},'Nothing yet. Decisions you make will stay here, and all of them are in History.'))}
 async function runPage(id){const my=seq,r=await api('runs/'+id);if(my!==seq)return;
   const order=['queued','running','watching','waiting'],at=order.indexOf(r.status==='fetching'?'queued':r.status),ended=at<0,names=['Queue','Agents','Watcher','Person'];
   const steps=el('div',{class:'steps'},names.map((n,i)=>el('span',{class:r.status==='failed'?(i===0?'done':i===1?'bad':''):ended||i<at?'done':i===at?'now':''},n)));
-  const head=card('Run '+r.id+': '+r.title,el('div',{class:'row'},pill(STATUS[r.status],r.status),el('span',{class:'mut'},'Sent by '+r.submitter+', '+when(r.created)+(r.practice?'. Practice mode: the AI answers are ready-made.':''))),el('div',{class:'gap'},steps),r.source.kind==='pr'?el('p',{class:'gap'},el('a',{href:'https://github.com/'+r.source.repo+'/pull/'+r.source.number,target:'_blank',rel:'noopener',style:'color:var(--acc)'},'Open Pull Request #'+r.source.number+' on GitHub')):null,
+  const back=el('button',{id:'back',style:'margin-bottom:12px',onclick:()=>{if(moves>0){moves--;history.back()}else go(me.user.role==='developer'?'history':'approvals')}},'\u2190 Back');
+  const head=card(null,back,el('h2',{},'Run '+r.id+': '+r.title),el('div',{class:'row'},pill(STATUS[r.status],r.status),el('span',{class:'mut'},'Sent by '+r.submitter+', '+when(r.created)+(r.practice?'. Practice mode: the AI answers are ready-made.':''))),el('div',{class:'gap'},steps),r.source.kind==='pr'?el('p',{class:'gap'},el('a',{href:'https://github.com/'+r.source.repo+'/pull/'+r.source.number,target:'_blank',rel:'noopener',style:'color:var(--acc)'},'Open Pull Request #'+r.source.number+' on GitHub')):null,
     ended&&r.before||at>=2?el('div',{class:'row gap'},el('button',{id:'export',onclick:()=>attempt(async()=>save(await api('runs/'+id+'/report')))},'Export report')):null);
   if(r.error){show(head,el('div',{class:'box bad'},'The agents could not finish: '+r.error));return}
   if(!r.before){show(head,el('p',{class:'mut'},r.status==='fetching'?'The GitHub agent is downloading the repo and reading its old commits...':r.status==='replaced'?'A newer version of this Pull Request came in.':r.status==='queued'?'Waiting for its turn...':'The agents are working. With the real AI this can take a few minutes.'));if(!ended)timer=setTimeout(()=>{if(my===seq)attempt(()=>runPage(id))},1500);return}

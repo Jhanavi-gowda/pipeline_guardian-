@@ -1,4 +1,4 @@
-import ast, difflib, os, re, json, hashlib, datetime, pathlib, shutil, subprocess, sys, time
+import ast, difflib, fnmatch, os, re, json, hashlib, datetime, pathlib, shutil, subprocess, sys, time
 from dotenv import load_dotenv
 from openai import OpenAI
 
@@ -69,7 +69,7 @@ def _call_llm_raw(role, system_prompt, user_message, max_tokens=3000):
 # ---------------------------------------------------------------------------
 SHEBANG = re.compile(r"^#!.*\b(ba|da|k|z)?sh\b")
 DOCKERFILE = re.compile(r"(^|/)(Dockerfile([.-][\w.-]+)?|[\w.-]+\.Dockerfile)$", re.I)
-WANTED = re.compile(r"(\.(py|ya?ml|tf|sh|bash)|(^|/)Dockerfile([.-][\w.-]+)?|\.Dockerfile)$", re.I)
+WANTED = re.compile(r"(\.(py|ya?ml|tf|sh|bash)|(^|/)Dockerfile([.-][\w.-]+)?|\.Dockerfile|(^|/)requirements[\w.-]*\.txt|(^|/)package(-lock)?\.json)$", re.I)
 
 def is_shell(fname, text):
     return bool(re.search(r"\.(sh|bash)$", fname, re.I) or SHEBANG.search(text[:200]))
@@ -77,6 +77,13 @@ def is_shell(fname, text):
 def is_wanted(fname, text):
     """Files we can check: known names, plus scripts with no extension that start with #!/bin/bash."""
     return bool(WANTED.search(fname)) or ("." not in fname.split("/")[-1] and is_shell(fname, text))
+
+def ignore_list(text):
+    """Read a .guardianignore file: one file name, folder/ or *.pattern per line."""
+    return [l.strip().lstrip("/") for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+
+def is_ignored(name, patterns):
+    return any(name.startswith(p) if p.endswith("/") else fnmatch.fnmatch(name, p) for p in patterns)
 
 def tags_for(fname, text):
     tags = [fname]
@@ -92,7 +99,7 @@ SECRET_WORD = r"(password|passwd|secret|token|api_?key)"
 RULES = [
     # (rule id, severity, file match, regex, message)
     ("HARDCODED-SECRET", "HIGH",   r"\.py$",       r"AKIA[0-9A-Z]{16}|(?i:" + SECRET_WORD + r"\w*\s*=\s*[\"'][^\"']+[\"'])", "Secret written directly in code"),
-    ("SQL-INJECTION",    "HIGH",   r"\.py$",       r"execute\(\s*\w+\s*\+|execute\(.*([\"']\s*\+|\+\s*[\"']|f\"|f'|[\"']\s*%|\.format\()",  "SQL query built by joining strings"),
+    ("SQL-INJECTION",    "HIGH",   r"\.py$",       r"execute\(\s*\w+\s*\+|execute\(.*([\"']\s*\+|\+\s*[\"']|f\"|f'|[\"']\s*%\s*\(|[\"']\s+%\s*\w|[\"']%\w+\s*\)|\.format\()",  "SQL query built by joining strings"),
     ("DEBUG-ON",         "MEDIUM", r"\.py$",       r"debug\s*=\s*True",         "Debug mode on (can leak internals)"),
     ("OPEN-BIND",        "MEDIUM", r"\.py$",       r"host\s*=\s*[\"']0\.0\.0\.0[\"']", "App listens on every network interface"),
     ("IMAGE-LATEST",     "MEDIUM", r"#docker$",    r"^FROM\s+(--\S+\s+)*\S+:latest", "Base image not pinned to a version"),
@@ -257,6 +264,40 @@ def findings_text(findings):
     return "\n".join(f"- [{f['severity']}] {f['file']}:{f['line']} {f['rule']}: {f['message']}" for f in findings)
 
 
+# One clear instruction per rule. The Fixer gets the ones it needs.
+APPROVED = "DECISION: APPROVE"      # what the Approver agent must write to suggest approval
+HOW_TO_FIX = {
+    "SH-EVAL": "Delete eval and any bash -c with a variable. Use a case statement that lists the allowed commands and runs each one directly.",
+    "SH-PIPE-TO-SHELL": "Download to a file with curl -fsSL -o, check it with sha256sum -c, then run the file.",
+    "SH-UNSAFE-RM": 'Quote the path and write the variable as "${NAME:?}" so an empty value stops the script.',
+    "SH-HARDCODED-SECRET": 'Remove the value. Read it from the environment: : "${NAME:?Set NAME first}"',
+    "SH-NO-STRICT-MODE": "Add set -euo pipefail right after the first line.",
+    "SH-TLS-OFF": "Remove -k, --insecure, --no-check-certificate or StrictHostKeyChecking=no.",
+    "K8S-IMAGE-LATEST": "Replace :latest (or a missing tag) with an exact version such as :1.0.0.",
+    "K8S-SECRET-IN-ENV": "Replace value: with valueFrom: secretKeyRef: name and key.",
+    "K8S-RUNS-AS-ROOT": "Add securityContext with runAsNonRoot: true and runAsUser: 10001 to the pod.",
+    "K8S-NO-LIMITS": "Add resources with requests and limits for cpu and memory to every container.",
+    "IMAGE-LATEST": "Write an exact version after the image name, such as python:3.12-slim.",
+    "RUNS-AS-ROOT": "Create a user and add a USER line with it after the last RUN that needs root.",
+}
+
+def findings_to_fix(findings):
+    rules = [r for r in HOW_TO_FIX if any(f["rule"] == r for f in findings)]
+    return findings_text(findings) + ("\n\nHOW TO FIX THEM:\n" + "\n".join(f"- {r}: {HOW_TO_FIX[r]}" for r in rules) if rules else "")
+
+def in_parts(files, limit=20_000):
+    """Split many files into groups the model can handle. A file that is too big alone is left out, so it stays unfixed and blocks."""
+    parts, size = [], 0
+    for name, text in files.items():
+        if len(text) > limit:
+            continue
+        if not parts or size + len(text) > limit:
+            parts.append({})
+            size = 0
+        parts[-1][name] = text
+        size += len(text)
+    return parts[:10]
+
 TRIAGE = """You are a security TRIAGE agent in a CI/CD pipeline guardian.
 You receive scanner findings. Rank them from most to least dangerous.
 For each one, give: the rule name, one plain-English sentence on why it matters, and a risk level.
@@ -305,6 +346,16 @@ Line 1 must be exactly 'NEXT: DONE' or 'NEXT: REDO FIXER'.
 Use REDO FIXER only if findings remain and you can say clearly what the Fixer should do differently.
 Then write at most 6 short, plain lines for the human who decides: what was wrong, what was fixed, what to check.
 Never say the change is approved. Only the human decides. Do not write code."""
+
+DEPENDENCY = """You are the DEPENDENCY agent. You receive libraries with known security holes, found by plain code.
+In at most 8 short, plain lines say which to update first and why, and which update could break the project.
+Use only the facts given. Do not invent versions."""
+
+SECRETS = """You are the SECRETS agent. You receive a list of secrets found in old commits. The values are hidden from you.
+In at most 8 short, plain lines say which look most dangerous and which look like test values.
+Always remind the reader: a leaked secret must be cancelled and replaced. Deleting it from the code is not enough."""
+DEPENDENCY += SAFETY
+SECRETS += SAFETY
 
 WATCHER = """You are the WATCHER. You check the other AI agents, not the code. You receive facts measured by plain code.
 In at most 4 short, plain lines, tell the human whether the agents did their job and what looks odd.
@@ -384,15 +435,28 @@ def run_pipeline(files, max_rounds=2, hint=""):
         print(triage)
 
         print("\n" + "=" * 70, "\n3. REVIEWER AGENT\n" + "=" * 70)
-        review = call_llm("reviewer", REVIEWER, "FILES:\n" + pack_files(files) + "\n\nRANKED FINDINGS:\n" + triage)
+        # The AI sees only the files that have problems, in groups it can handle.
+        work = {n: t for n, t in files.items() if any(f["file"] == n for f in before)}
+        parts = in_parts(work)
+        of = lambda found, part: [f for f in found if f["file"] in part]
+        review = "\n".join(call_llm("reviewer", REVIEWER, "FILES:\n" + pack_files(p) + "\n\nFINDINGS:\n" + findings_text(of(before, p)) + "\n\nTRIAGE NOTES:\n" + triage)
+                           for p in parts) or "The files are too big for the AI. A person must read them."
         print(review)
 
-        note = ("\n\nADVICE FROM THE MANAGER:\n" + hint) if hint else ""
+        advice = ("\n\nADVICE FROM THE MANAGER:\n" + hint) if hint else ""
         for rnd in range(1, max_rounds + 1):
             print("\n" + "=" * 70, f"\n4. FIXER AGENT (round {rnd})\n" + "=" * 70)
-            msg = "ORIGINAL FILES:\n" + pack_files(files) + "\n\nFINDINGS TO FIX:\n" + findings_text(before) + "\n\nREVIEWER NOTES:\n" + review + note
-            reply = call_llm("fixer", FIXER, msg, max_tokens=8000)
-            fixed = parse_files(reply, files)
+            fixed = dict(fixed)
+            for part in parts:
+                if rnd > 1 and not of(remaining, part):
+                    continue                       # this group is already clean
+                msg = ("ORIGINAL FILES:\n" + pack_files(part) + "\n\nFINDINGS TO FIX:\n" + findings_to_fix(of(before, part))
+                       + "\n\nREVIEWER NOTES:\n" + review + advice)
+                if rnd > 1:
+                    msg += ("\n\nYOUR LAST ATTEMPT STILL HAS THESE PROBLEMS, FIX THEM:\n" + findings_to_fix(of(remaining, part))
+                            + "\n\nYOUR LAST ATTEMPT:\n" + pack_files({n: fixed[n] for n in part}))
+                # A file the Fixer does not send again keeps its last fix.
+                fixed.update(parse_files(call_llm("fixer", FIXER, msg, max_tokens=8000), {n: fixed[n] for n in part}))
             changed = [n for n in files if fixed[n] != files[n]]
             print("Files changed:", changed or "none")
 
@@ -401,8 +465,6 @@ def run_pipeline(files, max_rounds=2, hint=""):
             print(findings_text(remaining))
             if not remaining:
                 break
-            note = ("\n\nYOUR LAST ATTEMPT STILL HAS THESE PROBLEMS, FIX THEM:\n" + findings_text(remaining)
-                    + "\n\nYOUR LAST ATTEMPT:\n" + pack_files(fixed))
 
     print("\n" + "=" * 70, "\n6. APPROVER AGENT\n" + "=" * 70)
     summary = (f"BEFORE: {len(before)} findings\n{findings_text(before)}\n\n"
@@ -536,6 +598,8 @@ DRY_REPLIES = {
     "reviewer": lambda m: "[dry run] Reviewer: all findings marked REAL.",
     "fixer":    dry_fixer,
     "manager":  lambda m: "NEXT: DONE\n[dry run] Manager: every agent has answered. Please check the findings and decide.",
+    "dependency": lambda m: "[dry run] Dependency: update the HIGH ones first.",
+    "secrets":  lambda m: "[dry run] Secrets: cancel and replace every real key in this list.",
     "watcher":  lambda m: "[dry run] Watcher: I compared the agents' answers with my own scan.",
     "approver": lambda m: "DECISION: APPROVE\n[dry run] Canned comment. No AI looked at this code.",
 }
@@ -609,6 +673,9 @@ def main():
         sys.exit(2)
     folder = args[0]
     files = load_folder(folder)
+    if option("ignore-file") and pathlib.Path(option("ignore-file")).is_file():
+        rules = ignore_list(pathlib.Path(option("ignore-file")).read_text(encoding="utf-8"))
+        files = {n: t for n, t in files.items() if not is_ignored(n, rules)}
     if not files:
         print("No bash, Python, YAML, Terraform or Dockerfile files found in", folder)
         sys.exit(2)

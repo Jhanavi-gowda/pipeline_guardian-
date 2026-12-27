@@ -1,12 +1,13 @@
 """The MANAGER agent and its records.
 It keeps the queue of code changes, runs the agents, waits for the Watcher, and then waits for a human.
 Nothing is ever approved by an AI: only decide() can approve, and it needs a signed-in person."""
-import contextlib, hashlib, hmac, io, json, os, pathlib, re, secrets, signal, sqlite3, sys, threading, time
+import contextlib, csv, hashlib, hmac, io, json, os, pathlib, re, secrets, signal, sqlite3, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import guardian
+import depcheck, guardian
 
 HERE = pathlib.Path(__file__).parent
 MAX_BODY, MAX_FILES = 1_000_000, 40
+MAX_INTERNAL = 5_000_000                       # the GitHub agent may send whole repos
 SESSION_HOURS = 8
 ROLES = ("developer", "approver", "admin")     # developer: submit. approver: also decide. admin: also add people.
 AI_LOCK = threading.Lock()                     # guardian.py keeps global state, so one run at a time
@@ -28,7 +29,7 @@ class Problem(Exception):
     def __init__(self, code, text):
         self.code, self.text = code, text
 
-def clean_files(raw):
+def clean_files(raw, limit=MAX_FILES):
     """Keep only safe file names and text we know how to check."""
     out = {}
     for name, text in raw.items():
@@ -38,15 +39,15 @@ def clean_files(raw):
         out[name[:200]] = text
     if not out:
         raise Problem(400, "No bash, Python, YAML, Terraform or Dockerfile files found.")
-    if len(out) > MAX_FILES:
-        raise Problem(400, f"Too many files ({len(out)}). The limit is {MAX_FILES}.")
+    if len(out) > limit:
+        raise Problem(400, f"Too many files ({len(out)}). The limit is {limit}.")
     return out
 
 class Manager:
-    def __init__(self, data_dir, token="", self_approval=False):
-        self.token, self.self_approval = token, self_approval
+    def __init__(self, data_dir, token="", self_approval=False, github_door=""):
+        self.token, self.self_approval, self.github_door = token, self_approval, github_door
         self.lock, self.wake = threading.RLock(), threading.Event()
-        self.fails, self.watcher_seen = {}, 0
+        self.fails, self.watcher_seen, self.github_seen = {}, 0, 0
         folder = pathlib.Path(data_dir)
         try:
             folder.mkdir(parents=True, exist_ok=True)
@@ -59,6 +60,12 @@ class Manager:
                 practice INTEGER, status TEXT, tries INTEGER DEFAULT 0, files TEXT, result TEXT, watch TEXT, human TEXT);
               CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT, who TEXT, action TEXT,
                 detail TEXT, prev TEXT, hash TEXT);""")
+            # Older databases do not have these columns yet. Adding them keeps all old records.
+            have = {c["name"] for c in self.db.execute("PRAGMA table_info(runs)")}
+            for column, change in (("source", "ALTER TABLE runs ADD COLUMN source TEXT"), ("extra", "ALTER TABLE runs ADD COLUMN extra TEXT"),
+                                   ("told", "ALTER TABLE runs ADD COLUMN told TEXT")):
+                if column not in have:
+                    self.db.execute(change)
         except (OSError, sqlite3.OperationalError) as e:
             sys.exit(f"Cannot save data in {folder}: {e}. The disk (PersistentVolume) is not writable for user {getattr(os, 'getuid', lambda: '?')()}.")
         # A restart in the middle of a run: put it back in the queue, but not for ever.
@@ -98,7 +105,7 @@ class Manager:
         if not row:
             raise Problem(404, "No such run.")
         d = dict(row)
-        for k in ("files", "result", "watch", "human"):
+        for k in ("files", "result", "watch", "human", "source", "extra", "told"):
             d[k] = json.loads(d[k]) if d[k] else None
         return d
 
@@ -160,19 +167,140 @@ class Manager:
         return dict(row) if row else None
 
     # ---- the Manager's work --------------------------------------------------
-    def submit(self, user, files, practice, title=""):
-        files = clean_files(files)
+    def add_run(self, who, title, practice, status, files, source, extra=None):
+        with self.lock:
+            rid = self.db.execute("INSERT INTO runs(submitter,title,created,practice,status,files,source,extra) VALUES(?,?,?,?,?,?,?,?)",
+                                  (who, str(title)[:100], now(), int(practice), status, json.dumps(files), json.dumps(source), json.dumps(extra or {}))).lastrowid
+        self.wake.set()
+        return rid
+
+    def check_can_start(self, practice):
         if not practice and not ai_ready():
             raise Problem(400, "No AI key is set on the server. Tick Practice mode, or add the key.")
         with self.lock:
-            waiting = self.db.execute("SELECT COUNT(*) c FROM runs WHERE status IN ('queued','running')").fetchone()["c"]
-            if waiting >= 50:
-                raise Problem(429, "The queue is full. Try again in a few minutes.")
-            rid = self.db.execute("INSERT INTO runs(submitter,title,created,practice,status,files) VALUES(?,?,?,?,'queued',?)",
-                                  (user, str(title or "Code check")[:100], now(), int(practice), json.dumps(files))).lastrowid
+            waiting = self.db.execute("SELECT COUNT(*) c FROM runs WHERE status IN ('fetching','queued','running')").fetchone()["c"]
+        if waiting >= 50:
+            raise Problem(429, "The queue is full. Try again in a few minutes.")
+
+    def submit(self, user, files, practice, title=""):
+        files = clean_files(files)
+        self.check_can_start(practice)
+        rid = self.add_run(user, title or "Code check", practice, "queued", files, {"kind": "files"})
         self.log(user, "submitted", f"run {rid}, {len(files)} file(s)" + (", practice" if practice else ""))
-        self.wake.set()
         return rid
+
+    def submit_repo(self, user, url, branch, practice):
+        """Ask the GitHub agent to fetch a whole public repo with its history."""
+        m = re.fullmatch(r"(?:https://)?github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?/?", str(url or "").strip())
+        branch = str(branch or "").strip()
+        if not m or ".." in m[1]:
+            raise Problem(400, "Paste a public GitHub address, like https://github.com/name/repo")
+        if branch and not re.fullmatch(r"[A-Za-z0-9][\w./-]{0,100}", branch):
+            raise Problem(400, "That branch name does not look right.")
+        if not self.github_alive():
+            raise Problem(503, "The GitHub agent is not answering. Check the guardian-github pod.")
+        self.check_can_start(practice)
+        rid = self.add_run(user, "Repo " + m[1], practice, "fetching", {}, {"kind": "repo", "repo": m[1], "branch": branch})
+        self.log(user, "asked for a repo check", f"run {rid}, {m[1]}" + (", practice" if practice else ""))
+        return rid
+
+    # ---- the GitHub agent's door ---------------------------------------------
+    def github_alive(self):
+        return time.time() - self.github_seen < 400
+
+    def next_repo(self):
+        with self.lock:
+            self.db.execute("UPDATE runs SET status='failed', result=? WHERE status='fetching' AND tries>=3",
+                            (json.dumps({"error": "The GitHub agent stopped 3 times during this download. The repo may be too big."}),))
+            row = self.db.execute("SELECT id FROM runs WHERE status='fetching' ORDER BY id LIMIT 1").fetchone()
+            if not row:
+                return None
+            self.db.execute("UPDATE runs SET tries=tries+1 WHERE id=?", (row["id"],))
+        return {"id": row["id"], **self.run_row(row["id"])["source"]}
+
+    @staticmethod
+    def clean_extra(d):
+        texts = lambda k: [str(x)[:300] for x in d.get(k) or []][:50]
+        secrets = [{k: (bool(s.get(k)) if k == "still_there" else str(s.get(k, ""))[:200]) for k in ("kind", "file", "commit", "date", "shown", "still_there")}
+                   for s in d.get("secrets") or []][:100]
+        return {"secrets": secrets, "notes": texts("notes"), "left_out": texts("left_out"), "commits": int(d.get("commits") or 0)}
+
+    def repo_arrived(self, rid, d):
+        extra = self.clean_extra(d)
+        try:
+            files = clean_files(d.get("files") or {}, 200)
+        except Problem:
+            files = {}                                    # nothing we can scan, but the history still counts
+        status, result = ("failed", json.dumps({"error": str(d["error"])[:300]})) if d.get("error") else ("queued", None)
+        with self.lock:
+            done = self.db.execute("UPDATE runs SET status=?, result=?, files=?, extra=?, tries=0 WHERE id=? AND status='fetching'",
+                                   (status, result, json.dumps(files), json.dumps(extra), rid)).rowcount
+        if done:
+            self.log("github agent", "could not download the repo" if d.get("error") else "downloaded the repo", f"run {rid}, {len(files)} file(s)")
+            self.wake.set()
+
+    def pr_arrived(self, d):
+        src = {"kind": "pr", "repo": str(d["repo"])[:200], "number": int(d["number"]), "sha": str(d["sha"])[:64], "author": str(d["author"])[:60]}
+        try:
+            files = clean_files(d["files"])
+        except Problem:
+            files = {}
+        practice = bool(d.get("practice", True)) or not ai_ready()
+        with self.lock:
+            for row in self.pr_runs():
+                if (row["repo"], row["number"]) == (src["repo"], src["number"]):
+                    if row["sha"] == src["sha"]:
+                        return row["id"]
+                    # A newer version came in: nobody may approve the old one any more.
+                    self.db.execute("UPDATE runs SET status='replaced' WHERE id=? AND status IN ('queued','running','watching','waiting')", (row["id"],))
+            rid = self.add_run("github:" + src["author"], f"PR #{src['number']}: {d.get('title', '')}", practice, "queued", files, src, self.clean_extra(d))
+        self.log("github agent", "found a Pull Request", f"run {rid}, {src['repo']} #{src['number']} by {src['author']}" + (", practice" if practice else ""))
+        return rid
+
+    def pr_runs(self):
+        with self.lock:
+            rows = self.db.execute("SELECT id, status, source, told FROM runs WHERE source LIKE ? ORDER BY id DESC LIMIT 500", ('{"kind": "pr"%',)).fetchall()
+        return [{**json.loads(r["source"]), "id": r["id"], "status": r["status"], "told": json.loads(r["told"] or "{}")} for r in rows]
+
+    def outbox(self):
+        """Results that GitHub does not know about yet."""
+        runs, out = self.pr_runs(), []
+        for r in runs:
+            if r["status"] not in ("waiting", "approved", "rejected", "failed") or r["told"].get("status") == r["status"]:
+                continue
+            old = next((x["told"]["comment_id"] for x in runs if (x["repo"], x["number"]) == (r["repo"], r["number"]) and x["told"].get("comment_id")), None)
+            state, description, comment = self.pr_message(self.run_row(r["id"]))
+            out.append({"id": r["id"], "status": r["status"], "repo": r["repo"], "number": r["number"], "sha": r["sha"], "comment_id": old,
+                        "state": state, "description": description, "comment": comment})
+        return out[:10]
+
+    def pr_message(self, run):
+        """What we write on GitHub. Only facts from plain code: no AI text, and no secrets."""
+        if run["status"] == "failed":
+            return "error", "The Guardian could not finish this check", "## Pipeline Guardian\n\nThe check could not finish. A person needs to look at the Guardian."
+        r, human = run["result"], run["human"] or {}
+        same = r["fixed"] == run["files"]
+        if run["status"] == "waiting":
+            state, line = "pending", "Checked. Waiting for a person to decide."
+        elif run["status"] == "rejected":
+            state, line = "failure", f"Rejected by {human['by']}. Reason: {human['reason']}"
+        elif same:
+            state, line = "success", f"Approved by {human['by']}" + (" as an exception." if human.get("exception") else ".")
+        else:
+            state, line = "failure", f"{human['by']} approved the suggested fix, not this code. Add the fix below and push again."
+        safe = lambda t: re.sub(r"([\\`*_\[\]<>|~])", r"\\\1", str(t).replace("\n", " ")).replace("@", "@\u200b")
+        rows = [f"| {f['severity']} | {safe(f['file'])} | {f['line'] or 'whole file'} | {f['rule']} | {safe(f['message'])} |" for f in r["before"][:50]]
+        rows += [f"| {f['severity']} | {safe(f['file'])} | library | {safe(f['rule'])} | {safe(f['package'])} {safe(f['version'])}: {safe(f['message'])}. {safe(f['fix'])} |"
+                 for f in (r.get("deps") or {}).get("findings", [])[:50]]
+        text = f"## Pipeline Guardian\n\n**{safe(line)}**\n\n" + ("| Severity | File | Line | Rule | What is wrong |\n|---|---|---|---|---|\n" + "\n".join(rows) if rows else "No problems found.")
+        reasons = self.blockers(run)
+        if reasons:
+            text += "\n\nStill open:\n" + "\n".join("- " + safe(b) for b in reasons)
+        diff = guardian.hide_secrets(guardian.diff_text(run["files"], r["fixed"]))
+        if diff:
+            fence = "`" * max(3, 1 + max(map(len, re.findall("`+", diff)), default=0))
+            text += f"\n\n<details><summary>Suggested fix</summary>\n\n{fence}diff\n{diff[:30000]}\n{fence}\n</details>"
+        return state, line, text
 
     def work_once(self):
         """Take the oldest waiting run and send it through all the agents."""
@@ -183,36 +311,52 @@ class Manager:
             self.db.execute("UPDATE runs SET status='running', tries=tries+1 WHERE id=?", (row["id"],))
         run = self.run_row(row["id"])
         try:
-            result, status = self.run_agents(run["files"], bool(run["practice"])), "watching"
+            result, status = self.run_agents(run["files"], bool(run["practice"]), run["extra"] or {}), "watching"
         except Exception as e:
             result, status = {"error": guardian.clean_error(e)}, "failed"
         with self.lock:
-            self.db.execute("UPDATE runs SET status=?, result=? WHERE id=?", (status, json.dumps(result), run["id"]))
+            self.db.execute("UPDATE runs SET status=?, result=? WHERE id=? AND status='running'", (status, json.dumps(result), run["id"]))
         self.log("manager", "agents finished" if status == "watching" else "agents failed", f"run {run['id']}")
         return True
 
-    def run_agents(self, files, practice):
+    def run_agents(self, files, practice, extra):
         with AI_LOCK:
             guardian.AUDIT.clear()
             guardian.DRY_RUN = practice
             with contextlib.redirect_stdout(io.StringIO()):
                 r = guardian.run_pipeline(files)
-                brief = self.ask_manager(files, r)
+                r.update(self.other_agents(files, extra))
+                brief = self.ask_manager(files, r, extra)
                 if brief.startswith("NEXT: REDO FIXER") and r["after"]:      # one more try, never a loop
                     guardian.audit("manager_redo", reason=brief[:300])
-                    again = guardian.run_pipeline(files, hint=brief)
+                    again = {**r, **guardian.run_pipeline(files, hint=brief)}
                     r = again if len(again["after"]) <= len(r["after"]) else r
-                    brief = self.ask_manager(files, r)
+                    brief = self.ask_manager(files, r, extra)
             r["brief"] = re.sub(r"^NEXT:.*\n?", "", brief).strip()
             r["audit"] = list(guardian.AUDIT)
         return r
 
     @staticmethod
-    def ask_manager(files, r):
+    def other_agents(files, extra):
+        """The Dependency and Secrets agents. Plain code finds, the AI only explains."""
+        out = {"deps": None, "deps_say": "", "secrets_say": ""}
+        if any(map(depcheck.is_dep_file, files)):
+            d = out["deps"] = depcheck.check(files)
+            lines = [f"- [{f['severity']}] {f['package']} {f['version']}: {f['rule']} {f['message']}. {f['fix']}" for f in d["findings"][:60]]
+            out["deps_say"] = guardian.call_llm("dependency", guardian.DEPENDENCY, f"CHECKED {d['checked']} LIBRARIES. ERROR: {d['error']}\n" + ("\n".join(lines) or "No known holes."), max_tokens=1500)
+        if extra.get("secrets"):
+            lines = [f"- {s['kind']} in {s['file']}, commit {s['commit']} of {s['date']}, " + ("still in the code today" if s["still_there"] else "removed later")
+                     for s in extra["secrets"][:60]]
+            out["secrets_say"] = guardian.call_llm("secrets", guardian.SECRETS, "FOUND IN OLD COMMITS:\n" + "\n".join(lines), max_tokens=1500)
+        return out
+
+    @staticmethod
+    def ask_manager(files, r, extra):
         return guardian.call_llm("manager", guardian.MANAGER,
             f"FILES: {', '.join(files)}\n\nFOUND:\n{guardian.findings_text(r['before'])}\n\nSTILL THERE AFTER THE FIX:\n"
             f"{guardian.findings_text(r['after'])}\n\nTRIAGE SAID:\n{r['triage']}\n\nREVIEWER SAID:\n{r['review']}\n\n"
-            f"APPROVER SAID:\n{r['approver_said']}", max_tokens=1500)
+            f"APPROVER SAID:\n{r['approver_said']}\n\nDEPENDENCY AGENT SAID:\n{r['deps_say'] or 'not needed'}\n\n"
+            f"SECRETS AGENT SAID:\n{r['secrets_say'] or 'not needed'}\n\nNOT CHECKED: {'; '.join(extra.get('notes') or []) or 'nothing'}", max_tokens=1500)
 
     def work_forever(self):
         while True:
@@ -232,7 +376,7 @@ class Manager:
         if not row:
             return None
         run = self.run_row(row["id"])
-        return {"id": run["id"], "practice": bool(run["practice"]), "files": run["files"], "result": run["result"]}
+        return {"id": run["id"], "practice": bool(run["practice"]), "files": run["files"], "result": run["result"], "extra": run["extra"]}
 
     def watched(self, rid, answer):
         alarms = [{"level": a["level"] if a.get("level") in ("HIGH", "MEDIUM", "LOW") else "HIGH", "text": str(a.get("text"))[:500]}
@@ -251,6 +395,15 @@ class Manager:
             out.append(f"{len(r['after'])} problem(s) are still there after the fix.")
         if r["injection"]:
             out.append("The code tries to give orders to the AI.")
+        deps, extra = r.get("deps") or {}, run["extra"] or {}
+        bad = sum(f["severity"] == "HIGH" for f in deps.get("findings", []))
+        if bad:
+            out.append(f"{bad} serious problem(s) in the libraries it uses.")
+        if deps.get("error"):
+            out.append("The libraries could not be checked: " + deps["error"])
+        if extra.get("secrets"):
+            out.append(f"{len(extra['secrets'])} secret(s) in old commits. Each real one must be cancelled and replaced.")
+        out += extra.get("notes") or []
         return out + [a["text"] for a in run["watch"]["alarms"] if a["level"] == "HIGH"]
 
     def decide(self, user, rid, approve, reason):
@@ -261,6 +414,8 @@ class Manager:
                 raise Problem(403, "Only an approver or admin can decide.")
             if run["status"] != "waiting":
                 raise Problem(409, "This run is not waiting for a decision.")
+            if not approve and len(reason) < 10:
+                raise Problem(400, "Write why you reject it (at least 10 characters), so the developer knows what to change.")
             if approve and run["submitter"] == user["name"] and not self.self_approval:
                 raise Problem(403, "You cannot approve your own code. Ask another approver.")
             blockers = self.blockers(run)
@@ -296,11 +451,11 @@ class Manager:
         out.update(practice=bool(run["practice"]), found=len(r.get("before", [])), left=len(r.get("after", [])), error=r.get("error"))
         if short:
             return out
-        out["files"] = list(run["files"])
+        out["files"], out["source"], out["extra"] = list(run["files"]), run["source"] or {"kind": "files"}, run["extra"] or {}
         if "before" in r:
             changed = {n: t for n, t in r["fixed"].items() if t != run["files"].get(n)}
             out.update({k: r[k] for k in ("before", "after", "injection", "brief", "triage", "review", "verdict", "audit")},
-                       watch=run["watch"], changed=changed, diff=guardian.hide_secrets(guardian.diff_text(run["files"], r["fixed"])),
+                       deps=r.get("deps"), deps_say=r.get("deps_say", ""), secrets_say=r.get("secrets_say", ""), watch=run["watch"], changed=changed, diff=guardian.hide_secrets(guardian.diff_text(run["files"], r["fixed"])),
                        blockers=self.blockers(run) if run["watch"] else [])
         out["may_decide"] = (run["status"] == "waiting" and user["role"] != "developer")
         out["may_approve"] = (out["may_decide"] and (self.self_approval or run["submitter"] != user["name"])
@@ -312,7 +467,7 @@ class Manager:
         with self.lock:
             rows = self.db.execute("SELECT result, watch FROM runs WHERE result IS NOT NULL ORDER BY id DESC LIMIT 50").fetchall()
         stats = {n: {"name": n, "answers": 0, "skipped": 0, "failed": 0, "seconds": 0.0}
-                 for n in ("triage", "reviewer", "fixer", "approver", "manager")}
+                 for n in ("triage", "reviewer", "fixer", "approver", "dependency", "secrets", "manager")}
         alarms = 0
         for row in rows:
             for e in json.loads(row["result"]).get("audit", []):
@@ -325,7 +480,50 @@ class Manager:
             alarms += len(json.loads(row["watch"])["alarms"]) if row["watch"] else 0
         for s in stats.values():
             s["seconds"] = round(s["seconds"] / s["answers"], 1) if s["answers"] else 0
-        return {"agents": list(stats.values()), "watcher_alive": time.time() - self.watcher_seen < 240, "alarms": alarms}
+        return {"agents": list(stats.values()), "watcher_alive": time.time() - self.watcher_seen < 240, "alarms": alarms,
+                "github_alive": self.github_alive(), "prs": len(self.pr_runs())}
+
+    # ---- export ---------------------------------------------------------------
+    def report(self, run):
+        """One check as a text file (Markdown). Secrets are hidden."""
+        r, h = run["result"] or {}, run["human"]
+        cell = lambda t: str(t).replace("|", "\\|").replace("\n", " ")
+        out = [f"# Pipeline Guardian report: run {run['id']}", "", f"- Change: {run['title']}", f"- Sent by: {run['submitter']}, {run['created']}",
+               f"- Mode: {'practice, no AI was used' if run['practice'] else 'real AI (' + guardian.MODEL + ')'}", f"- Status: {run['status']}"]
+        if h:
+            out += [f"- Decision: {'APPROVED' if h['approved'] else 'REJECTED'} by {h['by']}, {h['when']}" + (" (exception, with open problems)" if h["exception"] else ""),
+                    f"- Reason: {h['reason'] or 'none given'}", f"- What was decided on: {h['what']}, fingerprint {h['fingerprint']}"]
+        if "before" not in r:
+            return "\n".join(out + ["", r.get("error") or "Not finished yet."]) + "\n"
+        table = lambda title, heads, rows: ["", f"## {title}", ""] + (["| " + " | ".join(heads) + " |", "|" + "---|" * len(heads)] + ["| " + " | ".join(map(cell, x)) + " |" for x in rows] if rows else ["None."])
+        rows = lambda fs: [(f["severity"], f["file"], f["line"] or "whole file", f["rule"], f["message"]) for f in fs]
+        heads = ("Severity", "File", "Line", "Rule", "What is wrong")
+        out += table(f"Problems found ({len(r['before'])})", heads, rows(r["before"])) + table(f"Still there after the fix ({len(r['after'])})", heads, rows(r["after"]))
+        if r.get("deps"):
+            out += table(f"Libraries ({r['deps']['checked']} checked)", ("Severity", "Library", "Version", "Hole", "What is wrong", "Fix"),
+                         [(f["severity"], f["package"], f["version"], f["rule"], f["message"], f["fix"]) for f in r["deps"]["findings"]])
+        if (run["extra"] or {}).get("secrets"):
+            out += table("Secrets in old commits", ("Kind", "File", "Commit", "Date", "Still in the code"),
+                         [(s["kind"], s["file"], s["commit"], s["date"], "yes" if s["still_there"] else "no") for s in run["extra"]["secrets"]])
+        if run["watch"]:
+            out += table("Watcher alarms", ("Level", "What it saw"), [(a["level"], a["text"]) for a in run["watch"]["alarms"]])
+        out += ["", "## Manager's summary", "", r["brief"], "", "## Suggested fix", "", "~~~~~~diff", guardian.hide_secrets(guardian.diff_text(run["files"], r["fixed"])) or "No changes.", "~~~~~~"]
+        return "\n".join(out) + "\n"
+
+    def history_csv(self, user):
+        """All checks as a table for Excel."""
+        with self.lock:
+            ids = [r["id"] for r in self.db.execute("SELECT id FROM runs WHERE ?='' OR submitter=? ORDER BY id", ((user["name"],) * 2 if user["role"] == "developer" else ("", "")))]
+        safe = lambda v: "'" + v if isinstance(v, str) and v[:1] in "=+-@\t\r" and v else v      # Excel must not run a cell as a formula
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["Run", "Change", "Sent by", "When", "Practice", "Problems found", "Left after fix", "Status", "Decided by", "Decided when", "Exception", "Reason"])
+        for i in ids:
+            v = self.view(user, self.run_row(i), short=True)
+            h = v["human"] or {}
+            w.writerow(map(safe, [v["id"], v["title"], v["submitter"], v["created"], "yes" if v["practice"] else "no", v["found"], v["left"], v["status"],
+                                  h.get("by", ""), h.get("when", ""), "yes" if h.get("exception") else "", h.get("reason", "")]))
+        return "\ufeff" + buf.getvalue()
 
     # ---- web requests ----------------------------------------------------------
     def handle(self, method, path, headers, body):
@@ -350,6 +548,29 @@ class Manager:
             if not isinstance(data, dict):
                 raise Problem(400, "The request must be a JSON object.")
 
+        if path.startswith("/internal/github/"):       # its own key: this door cannot reach the Watcher's
+            if not self.github_door or not hmac.compare_digest(headers.get("Authorization", "").encode(), ("Bearer " + self.github_door).encode()):
+                raise Problem(401, "Not allowed.")
+            self.github_seen = time.time()
+            what = path.removeprefix("/internal/github/")
+            m = re.fullmatch(r"(repo|told)/(\d+)", what)
+            if method == "GET" and what == "next":
+                return 200, {"job": self.next_repo()}, None
+            if method == "GET" and what == "known":
+                return 200, {"known": [f"{r['repo']}#{r['number']}@{r['sha']}" for r in self.pr_runs()]}, None
+            if method == "GET" and what == "outbox":
+                return 200, {"messages": self.outbox()}, None
+            if method == "POST" and what == "pr":
+                return 200, {"id": self.pr_arrived(data)}, None
+            if method == "POST" and m and m[1] == "repo":
+                self.repo_arrived(int(m[2]), data)
+                return 200, {"ok": True}, None
+            if method == "POST" and m:
+                with self.lock:
+                    self.db.execute("UPDATE runs SET told=? WHERE id=?", (json.dumps({"status": data["status"], "comment_id": int(data["comment_id"])}), int(m[2])))
+                self.log("github agent", "told GitHub", f"run {m[2]}, {data['status']}")
+                return 200, {"ok": True}, None
+            raise Problem(404, "Not found.")
         if path.startswith("/internal/"):
             if not self.token or not hmac.compare_digest(headers.get("Authorization", "").encode(), ("Bearer " + self.token).encode()):
                 raise Problem(401, "Not allowed.")
@@ -370,7 +591,7 @@ class Manager:
 
         if (method, path) == ("GET", "/api/me"):
             return 200, {"setup_needed": not self.has_users(), "user": user, "ai_ready": ai_ready(), "model": guardian.MODEL,
-                         "self_approval": self.self_approval}, None
+                         "self_approval": self.self_approval, "github": self.github_alive()}, None
         if (method, path) == ("POST", "/api/setup"):
             self.slow_down("*setup*")
             with self.lock:
@@ -401,6 +622,17 @@ class Manager:
             if not isinstance(data.get("files"), dict):
                 raise Problem(400, 'Send {"files": {name: text}}.')
             return 200, {"id": self.submit(user["name"], data["files"], bool(data.get("practice", True)), data.get("title"))}, None
+        if (method, path) == ("POST", "/api/repos"):
+            return 200, {"id": self.submit_repo(user["name"], data.get("url"), data.get("branch"), bool(data.get("practice", True)))}, None
+        if (method, path) == ("GET", "/api/export"):
+            self.log(user["name"], "exported the history")
+            return 200, {"name": "guardian-history.csv", "text": self.history_csv(user)}, None
+        m = re.fullmatch(r"/api/runs/(\d{1,12})/report", path)
+        if m and method == "GET":
+            run = self.run_row(int(m[1]))
+            if not self.can_see(user, run):
+                raise Problem(404, "No such run.")
+            return 200, {"name": f"guardian-run-{run['id']}.md", "text": self.report(run)}, None
         m = re.fullmatch(r"/api/runs/(\d{1,12})(/decision)?", path)
         if m:
             run = self.run_row(int(m.group(1)))
@@ -457,7 +689,7 @@ def make_handler(answer, page=None):
                 n = int(self.headers.get("Content-Length", 0))
             except ValueError:
                 n = -1
-            if not 0 <= n <= MAX_BODY:
+            if not 0 <= n <= (MAX_INTERNAL if self.path.startswith("/internal/") and not page else MAX_BODY):
                 return self.send(413 if n > 0 else 400, json.dumps({"error": "Too big (max 1 MB)."}).encode())
             code, data, cookie = answer(method, self.path, self.headers, self.rfile.read(n))
             self.send(code, json.dumps(data).encode(), cookie=cookie)
@@ -485,7 +717,8 @@ def serve(handler, port, name):
 
 def from_env():
     return Manager(os.environ.get("DATA_DIR", HERE / "_guardian_data"), os.environ.get("GUARDIAN_INTERNAL_TOKEN", ""),
-                   os.environ.get("GUARDIAN_ALLOW_SELF_APPROVAL", "false").lower() == "true")
+                   os.environ.get("GUARDIAN_ALLOW_SELF_APPROVAL", "false").lower() == "true",
+                   os.environ.get("GUARDIAN_GITHUB_DOOR", ""))
 
 if __name__ == "__main__":
     manager = from_env()

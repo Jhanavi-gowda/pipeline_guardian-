@@ -1,0 +1,70 @@
+# The GitHub agent: watches Pull Requests and downloads repos. It handles strangers' code, so it gets NO AI key,
+# and its password opens only its own door at the Manager.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: guardian-github
+  namespace: guardian
+  labels:
+    app: guardian-github
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: guardian-github
+  template:
+    metadata:
+      labels:
+        app: guardian-github
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: github
+          image: pipeline-guardian:2.2.0
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/app/github_agent.py"]
+          envFrom:
+            - configMapRef:
+                name: guardian-config
+            - secretRef:
+                name: guardian-github         # GITHUB_TOKEN, only if you want results written on GitHub
+                optional: true
+          env:
+            - name: GUARDIAN_GITHUB_DOOR      # needed: the pod waits until you create this Secret
+              valueFrom:
+                secretKeyRef:
+                  name: guardian-github-door
+                  key: token
+            - name: WORK_DIR
+              value: /work
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: work
+              mountPath: /work
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: work
+          emptyDir:
+            sizeLimit: 1Gi

@@ -6,27 +6,34 @@ permissions:
 
 jobs:
   guardian:
+    # Plain scan of the files this Pull Request changes. No AI and no keys here: the full check runs in your cluster.
     runs-on: ubuntu-latest
     steps:
+      # The Guardian itself comes from the main branch, so a Pull Request cannot switch its own check off.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: guardian
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: change
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r guardian/requirements.txt
 
-      - name: Build the Guardian image
-        run: docker build -t pipeline-guardian .
-
-      - name: Run the Guardian on the app folder
+      - name: Check the changed files
         env:
-          OPENAI_KEY: ${{ secrets.OPENAI_KEY }}
-          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
-        run: |
-          # No secrets set? Run in dry-run mode so the flow still works.
-          if [ -z "$OPENAI_KEY" ]; then DRY=1; else DRY=0; fi
-          docker run --rm --user "$(id -u):$(id -g)" \
-            -e GUARDIAN_DRY_RUN=$DRY -e OPENAI_KEY -e OPENAI_BASE_URL \
-            -v "$PWD/sample_app:/work" pipeline-guardian /work --strict
+          GUARDIAN_DRY_RUN: "1"
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: bash guardian/scripts/check_pr.sh change "$BASE" results
 
-      - name: Save the report, audit log and fixed files
+      - name: Save the report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: guardian-output
-          path: sample_app/_guardian_out
+          path: results
+          if-no-files-found: ignore

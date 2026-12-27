@@ -49,17 +49,18 @@ bash scripts/k8s-down.sh                                 # remove everything
 
 **By hand** (these also work in PowerShell):
 ```
-docker build -t pipeline-guardian:2.1.0 -f Dockerfile .
-docker build -t pipeline-guardian-web:2.1.0 -f Dockerfile.web .
+docker build -t pipeline-guardian:2.2.0 -f Dockerfile .
+docker build -t pipeline-guardian-web:2.2.0 -f Dockerfile.web .
 kubectl apply -f k8s/00-namespace.yaml
 kubectl -n guardian create secret generic guardian-internal "--from-literal=token=$([guid]::NewGuid())$([guid]::NewGuid())"
+kubectl -n guardian create secret generic guardian-github-door "--from-literal=token=$([guid]::NewGuid())$([guid]::NewGuid())"
 kubectl -n guardian create secret generic guardian-ai --from-env-file=.env
 kubectl apply -f k8s/
 kubectl -n guardian get pods
 kubectl -n guardian logs deployment/guardian-manager
 kubectl -n guardian port-forward service/guardian-web 8000:80
 ```
-The `guardian-internal` line is for PowerShell. It makes a random password that only the Manager and Watcher share.
+The `guardian-internal` and `guardian-github-door` lines are for PowerShell. They make random passwords that the Watcher and the GitHub agent use to talk to the Manager.
 The `guardian-ai` line is only for real AI runs: skip it for practice mode. Write the values in `.env` without quotes.
 
 Open http://localhost:8000 and create the admin account with the setup code from the Manager's log.
@@ -79,21 +80,43 @@ A Job marked **Failed** normally means the Guardian said BLOCK.
 | `k8s/30-web.yaml` | Dashboard: 2 copies, holds no data and no AI key |
 | `k8s/40-manager.yaml` | Manager: 1 copy, with a disk for its records |
 | `k8s/50-watcher.yaml` | Watcher: checks the other agents |
+| `k8s/60-github.yaml` | GitHub agent: Pull Requests and repo downloads. No AI key |
 | `k8s/jobs/scan-job.yaml` | One scan: fetch the repo, then check it |
+
+### Pull Requests, old secrets and libraries
+
+- **GitHub agent:** looks for new Pull Requests in the repos listed in `GUARDIAN_PR_REPOS` (every 5 minutes, or every minute with a token) and sends the changed files to the agents. A new push replaces the old check.
+- **Secrets agent:** when you check a whole repo, every old commit is searched for passwords and keys. The values are never shown or sent to the AI.
+- **Dependency agent:** looks up every library in `requirements*.txt` and `package-lock.json` at [OSV.dev](https://osv.dev). Only names and versions are sent.
+
+Pull Requests use the AI key only for the people in `GUARDIAN_PR_AI_FOR`. Everyone else gets the plain scan, so a stranger cannot spend your key.
+
+**To write results back on GitHub** (optional), create a fine-grained token for this one repo with *Pull requests: write*, *Commit statuses: write* and *Contents: read*. Put `GITHUB_TOKEN=...` in a file, then:
+```
+kubectl -n guardian create secret generic guardian-github --from-env-file=<that file>
+kubectl -n guardian rollout restart deployment/guardian-github
+```
+Without a token, the results are only on the dashboard. The Guardian never merges anything.
+
+`.guardianignore` lists files to skip. For a Pull Request it is read from the main branch, so a Pull Request cannot hide its own files.
+
+`.github/workflows/guardian.yml` also runs the plain scan on every Pull Request inside GitHub, without AI or keys, so there is a check even when your cluster is off.
 
 ### Who decides
 
 1. The **Manager** sends the code through Triage, Reviewer, Fixer and Approver, retries an agent that fails, and writes a summary.
 2. The **Watcher** scans the code again by itself and compares. It raises an alarm if an agent skipped its job or said something untrue. Without its report, nothing can be approved.
-3. A **person** approves or rejects. If problems remain, only an admin can approve, and must write why.
+3. A **person** approves or rejects. If problems remain, only an admin can approve, and must write why. Rejecting always needs a reason.
 
 Roles: **developer** sends code and sees only their own checks, **approver** also decides, **admin** also adds people.
-Every step goes into a log where each line holds the fingerprint of the line before, so a line changed in the middle shows up.
+Every step goes into a log where each line holds the fingerprint of the line before, so a line changed in the middle shows up. **History** can be exported for Excel, and each check as a report.
+
+Limit: a person who approves their own Pull Request is not stopped, because GitHub names and dashboard names are not linked yet.
 
 Before a team uses it: set `GUARDIAN_ALLOW_SELF_APPROVAL` to `"false"`, and put HTTPS in front of the dashboard.
 The Manager's disk holds the submitted code, so treat it as private.
 
-If a pod shows `ErrImagePull` or `ImagePullBackOff`, the cluster cannot see your local images. For kind, run `kind load docker-image pipeline-guardian:2.1.0 pipeline-guardian-web:2.1.0`.
+If a pod shows `ErrImagePull` or `ImagePullBackOff`, the cluster cannot see your local images. For kind, run `kind load docker-image pipeline-guardian:2.2.0 pipeline-guardian-web:2.2.0`.
 
 The dashboard has a sign-in but no HTTPS. Do not open it to a network without adding HTTPS first.
 

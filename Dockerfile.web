@@ -3,7 +3,7 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd -m -u 10001 guardian
-COPY guardian.py manager.py watcher.py server.py index.html ./
+COPY guardian.py depcheck.py history.py github_agent.py manager.py watcher.py server.py index.html ./
 COPY sample_app ./sample_app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOST=0.0.0.0 PORT=8000
 RUN mkdir /data && chown 10001:10001 /data

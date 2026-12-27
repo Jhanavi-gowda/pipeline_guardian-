@@ -29,11 +29,14 @@ jobs:
       - name: Install the Guardian
         run: bash scripts/k8s-up.sh
       - name: Use it like a person would
+        env:
+          REPO: https://github.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
           kubectl -n guardian port-forward service/guardian-web 8000:80 &
           curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://localhost:8000/healthz
           code="$(kubectl -n guardian logs deployment/guardian-manager | sed -n 's/.*admin account: //p')"
-          python scripts/smoke_test.py http://localhost:8000 "$code"
+          python scripts/smoke_test.py http://localhost:8000 "$code" "$REPO" "$BRANCH"
       - name: Kill the Manager. Its records must survive
         run: |
           kubectl -n guardian delete pod -l app=guardian-manager
@@ -58,3 +61,5 @@ jobs:
           kubectl -n guardian get all
           kubectl -n guardian describe pods
           kubectl -n guardian logs deployment/guardian-watcher --tail=30
+          kubectl -n guardian logs deployment/guardian-github --tail=30
+          kubectl -n guardian logs deployment/guardian-manager --tail=30

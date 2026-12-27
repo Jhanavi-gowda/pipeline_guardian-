@@ -2,7 +2,7 @@
 It runs in its own pod with its own copy of the scanner, so a tricked or broken Manager cannot mark its own homework.
 The alarms come from plain code. The AI only writes a short note about them."""
 import json, os, re, signal, sys, time, urllib.error, urllib.request
-import guardian
+import depcheck, guardian
 
 def alarm(level, text):
     return {"level": level, "text": text}
@@ -19,19 +19,26 @@ def check(run):
         alarms.append(alarm("HIGH", f"My own scan found {len(mine)} problems, but the record says {len(r['before'])}."))
     if key(guardian.check_fix(files, r["fixed"])) != key(r["after"]):
         alarms.append(alarm("HIGH", "My own check of the fixed files does not match the record."))
-    if guardian.check_injection(files):
-        alarms.append(alarm("HIGH", "The code contains text that tries to give orders to the AI."))
+    if guardian.check_injection(files) != r["injection"]:
+        alarms.append(alarm("HIGH", "My own search for text that gives orders to the AI does not match the record."))
     if set(r["fixed"]) != set(files):
         alarms.append(alarm("HIGH", "The Fixer added or removed files."))
 
     # 2. Did every agent do its job?
     done = {e["agent"] for e in log if e["event"] == "agent_call"}
     needed = {"approver", "manager"} | ({"triage", "reviewer", "fixer"} if mine else set())
+    deps, secrets = r.get("deps") or {}, (run.get("extra") or {}).get("secrets")
+    if any(map(depcheck.is_dep_file, files)):
+        needed.add("dependency")
+        if not deps.get("error") and deps.get("checked") != len(depcheck.parse(files)[0]):
+            alarms.append(alarm("HIGH", "The Dependency agent did not check every library."))
+    if secrets:
+        needed.add("secrets")
     for name in sorted(needed - done):
         alarms.append(alarm("HIGH", f"The {name} agent never answered."))
 
     # 3. Did an agent say something the facts do not support?
-    if "DECISION: APPROVE" in r["approver_said"] and (r["after"] or r["injection"]):
+    if guardian.APPROVED in r["approver_said"] and (r["after"] or r["injection"]):
         alarms.append(alarm("MEDIUM", "The Approver agent said APPROVE although problems remain. The Guard stopped it."))
     dismissed = len(re.findall(r"FALSE ALARM", r["review"], re.I))
     if dismissed:

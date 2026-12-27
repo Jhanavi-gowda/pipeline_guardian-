@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION=2.1.0
+VERSION=2.2.0
 IMAGES=("pipeline-guardian:$VERSION" "pipeline-guardian-web:$VERSION")
 
 context="$(kubectl config current-context)"
@@ -21,11 +21,13 @@ esac
 
 kubectl apply -f k8s/00-namespace.yaml
 
-# A random password that only the Manager and the Watcher share. Made once, then kept.
-if ! kubectl -n guardian get secret guardian-internal >/dev/null 2>&1; then
-  token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-  kubectl -n guardian create secret generic guardian-internal --from-literal=token="$token"
-fi
+# Random passwords the Watcher and the GitHub agent use to talk to the Manager. Made once, then kept.
+for secret in guardian-internal guardian-github-door; do
+  if ! kubectl -n guardian get secret "$secret" >/dev/null 2>&1; then
+    token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    kubectl -n guardian create secret generic "$secret" --from-literal=token="$token"
+  fi
+done
 
 # Put the AI key in a Secret if there is a .env file. The key is never printed.
 if [[ -f .env ]]; then
@@ -38,7 +40,7 @@ fi
 # Restart so the pods pick up a rebuilt image or a changed key.
 kubectl apply -f k8s/
 kubectl -n guardian rollout restart deployment
-for name in guardian-manager guardian-watcher guardian-web; do
+for name in guardian-manager guardian-watcher guardian-github guardian-web; do
   kubectl -n guardian rollout status "deployment/$name" --timeout=180s
 done
 

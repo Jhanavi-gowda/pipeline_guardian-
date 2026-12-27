@@ -26,7 +26,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: watcher
-          image: pipeline-guardian-web:2.1.0
+          image: pipeline-guardian-web:2.2.0
           imagePullPolicy: IfNotPresent
           args: ["/app/watcher.py"]
           envFrom:

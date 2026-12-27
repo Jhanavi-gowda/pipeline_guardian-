@@ -1,0 +1,5 @@
+# Files the Guardian skips in this repo: they contain unsafe code on purpose.
+guardian.py
+tests/
+sample_app/
+scripts/smoke_test.py

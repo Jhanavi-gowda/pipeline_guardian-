@@ -75,7 +75,8 @@ def test_python_secret_in_capitals():
 def test_sql_rule():
     for bad in ('db.execute("SELECT " + name)', "db.execute(query + name)", 'db.execute(f"SELECT {name}")', 'db.execute("SELECT %s" % name)'):
         assert "SQL-INJECTION" in rules("a.py", bad), bad
-    assert rules("a.py", 'db.execute("SELECT ?", (now + 5,))') == set()
+    for good in ('db.execute("SELECT ?", (now + 5,))', "db.execute(\"SELECT a WHERE b LIKE '%x%'\")"):
+        assert rules("a.py", good) == set(), good
 
 def test_k8s_rules():
     bad = (ROOT / "sample_app/k8s/deployment.yaml").read_text()
@@ -88,7 +89,7 @@ def test_our_own_files_pass():
     for folder in ("k8s", "scripts"):
         files.update({f"{folder}/{n}": t for n, t in g.load_folder(ROOT / folder).items()})
     files.update({p.name: p.read_text() for p in ROOT.glob("Dockerfile*")})
-    files.update({n: (ROOT / n).read_text() for n in ("server.py", "manager.py", "watcher.py")})
+    files.update({n: (ROOT / n).read_text() for n in ("server.py", "manager.py", "watcher.py", "depcheck.py", "history.py", "github_agent.py")})
     assert len(files) >= 12
     assert g.scan(files) == []
 

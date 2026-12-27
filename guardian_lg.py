@@ -48,7 +48,7 @@ def tester_node(s):
 
 def guard_node(s):
     v = g.guard(s["verdict"], s["remaining"], s["injection"])
-    decision = "APPROVE" if v.startswith("DECISION: APPROVE") else "BLOCK"
+    decision = "APPROVE" if v.startswith(g.APPROVED) else "BLOCK"
     g.audit("guard_decision", decision=decision)
     print("[7 Guard]", decision)
     return {"verdict": v, "decision": decision}
@@ -84,9 +84,9 @@ def reviewer_node(s):
             "FILES:\n" + g.pack_files(s["files"]) + "\n\nRANKED FINDINGS:\n" + s["triage"])}
 
 def fixer_node(s):
-    msg = "ORIGINAL FILES:\n" + g.pack_files(s["files"]) + "\n\nFINDINGS TO FIX:\n" + g.findings_text(s["before"]) + "\n\nREVIEWER NOTES:\n" + s["review"] + s.get("note", "")
+    msg = "ORIGINAL FILES:\n" + g.pack_files(s["files"]) + "\n\nFINDINGS TO FIX:\n" + g.findings_to_fix(s["before"]) + "\n\nREVIEWER NOTES:\n" + s["review"] + s.get("note", "")
     reply = g.call_llm("fixer", g.FIXER, msg, max_tokens=8000)
-    return {"fixed": g.parse_files(reply, s["files"]), "round": s["round"] + 1}
+    return {"fixed": g.parse_files(reply, s.get("fixed") or s["files"]), "round": s["round"] + 1}
 
 def approver_node(s):
     summary = (f"BEFORE: {len(s['before'])} findings\n{g.findings_text(s['before'])}\n\n"

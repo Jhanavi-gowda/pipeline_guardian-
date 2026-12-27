@@ -2,7 +2,7 @@
 It runs in its own pod with its own copy of the scanner, so a tricked or broken Manager cannot mark its own homework.
 The alarms come from plain code. The AI only writes a short note about them."""
 import json, os, re, signal, sys, time, urllib.error, urllib.request
-import depcheck, guardian
+import depcheck, guardian, stages
 
 def alarm(level, text):
     return {"level": level, "text": text}
@@ -34,6 +34,11 @@ def check(run):
             alarms.append(alarm("HIGH", "The Dependency agent did not check every library."))
     if secrets:
         needed.add("secrets")
+    if r.get("stages"):
+        if r["stages"]["findings"] != stages.check(r["fixed"])["findings"]:
+            alarms.append(alarm("HIGH", "My own check of the image, deploy and test steps does not match the record."))
+        for name in sorted(set(stages.wanted(files)) - done):
+            alarms.append(alarm("MEDIUM", f"The {name} agent did not answer. It only gives advice, so the check went on."))
     for name in sorted(needed - done):
         alarms.append(alarm("HIGH", f"The {name} agent never answered."))
 

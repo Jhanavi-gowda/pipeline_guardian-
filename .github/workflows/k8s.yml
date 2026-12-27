@@ -36,7 +36,7 @@ jobs:
           kubectl -n guardian port-forward service/guardian-web 8000:80 &
           curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://localhost:8000/healthz
           code="$(kubectl -n guardian logs deployment/guardian-manager | sed -n 's/.*admin account: //p')"
-          python scripts/smoke_test.py http://localhost:8000 "$code" "$REPO" "$BRANCH"
+          python scripts/smoke_test.py http://localhost:8000 "$code" "$REPO" "$BRANCH" --runtime
       - name: Kill the Manager. Its records must survive
         run: |
           kubectl -n guardian delete pod -l app=guardian-manager
@@ -62,4 +62,5 @@ jobs:
           kubectl -n guardian describe pods
           kubectl -n guardian logs deployment/guardian-watcher --tail=30
           kubectl -n guardian logs deployment/guardian-github --tail=30
+          kubectl -n guardian logs deployment/guardian-runtime --tail=30
           kubectl -n guardian logs deployment/guardian-manager --tail=30

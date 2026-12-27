@@ -22,7 +22,9 @@ def api(path, body=None):
 login = {"name": "smoke-admin", "password": "only-for-this-test"}
 if code == "--after-restart":
     api("login", login)
-    assert api("runs/1")["status"] == "approved", "the approval was lost"
+    # Look it up by name: the GitHub agent may have sent an open Pull Request first, so it is not always run 1.
+    mine = [r for r in api("runs")["runs"] if r["title"] == "Smoke test"]
+    assert mine and mine[0]["status"] == "approved", f"the approval was lost: {mine}"
     assert api("events")["intact"], "the log is broken"
     print("OK: people, decisions and log survived the restart")
     sys.exit()
@@ -37,7 +39,7 @@ def wait_for(run):
     assert r["status"] == "waiting", f"stuck at {r['status']}: {r.get('error')}"
     return r
 
-run = api("runs", {"files": api("sample"), "practice": True})["id"]
+run = api("runs", {"files": api("sample"), "practice": True, "title": "Smoke test"})["id"]
 r = wait_for(run)
 assert r["found"] == 23 and r["left"] == 0 and r["watch"]["alarms"] == [], (r["found"], r["left"], r["watch"])
 assert api(f"runs/{run}/decision", {"approve": True, "reason": "smoke test"})["approved"]
@@ -57,6 +59,17 @@ if len(sys.argv) > 3:       # a repo address and branch: really download it
     assert "Pipeline Guardian report" in api(f"runs/{r['id']}/report")["text"]
     print("OK: repo downloaded and its old commits read")
 
+if "--runtime" in sys.argv:       # does the Runtime agent really see this cluster?
+    for _ in range(40):
+        seen = {a["app"]: a for a in api("runtime")["apps"]}
+        if "guardian-manager" in seen:
+            break
+        time.sleep(3)
+    assert "guardian-manager" in seen, seen
+    assert not [x for a in seen.values() if a["app"].startswith("guardian-") for x in a["alerts"] if x["level"] == "HIGH"], seen
+    print("OK: the Runtime agent sees the running apps")
+
+assert len(api("overview")["steps"]) == 8 and api("backup", {})["backups"]
 try:
     urllib.request.urlopen(base + "/internal/next")
     sys.exit("The internal door is open to the outside")

@@ -1,9 +1,9 @@
 """The MANAGER agent and its records.
 It keeps the queue of code changes, runs the agents, waits for the Watcher, and then waits for a human.
 Nothing is ever approved by an AI: only decide() can approve, and it needs a signed-in person."""
-import contextlib, csv, hashlib, hmac, io, json, os, pathlib, re, secrets, signal, sqlite3, sys, threading, time
+import base64, concurrent.futures, contextlib, csv, hashlib, hmac, io, json, os, pathlib, re, secrets, signal, shutil, sqlite3, ssl, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import depcheck, guardian
+import depcheck, guardian, stages
 
 HERE = pathlib.Path(__file__).parent
 MAX_BODY, MAX_FILES = 1_000_000, 40
@@ -44,13 +44,17 @@ def clean_files(raw, limit=MAX_FILES):
     return out
 
 class Manager:
-    def __init__(self, data_dir, token="", self_approval=False, github_door=""):
-        self.token, self.self_approval, self.github_door = token, self_approval, github_door
+    def __init__(self, data_dir, token="", self_approval=False, github_door="", runtime_door="", backup_dir=None):
+        self.token, self.github_door, self.runtime_door = token, github_door, runtime_door
         self.lock, self.wake = threading.RLock(), threading.Event()
-        self.fails, self.watcher_seen, self.github_seen = {}, 0, 0
+        self.fails, self.watcher_seen, self.github_seen, self.runtime_seen = {}, 0, 0, 0
+        self.explaining = False
         folder = pathlib.Path(data_dir)
         try:
             folder.mkdir(parents=True, exist_ok=True)
+            self.backups = pathlib.Path(backup_dir) if backup_dir else folder / "backups"
+            self.backups.mkdir(parents=True, exist_ok=True)
+            self.restore(folder, os.environ.get("GUARDIAN_RESTORE", ""))
             self.db = sqlite3.connect(folder / "guardian.db", check_same_thread=False, isolation_level=None)
             self.db.row_factory = sqlite3.Row
             self.db.executescript("""
@@ -59,7 +63,10 @@ class Manager:
               CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, submitter TEXT, title TEXT, created TEXT,
                 practice INTEGER, status TEXT, tries INTEGER DEFAULT 0, files TEXT, result TEXT, watch TEXT, human TEXT);
               CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT, who TEXT, action TEXT,
-                detail TEXT, prev TEXT, hash TEXT);""")
+                detail TEXT, prev TEXT, hash TEXT);
+              CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);""")
+            if "github" not in {c["name"] for c in self.db.execute("PRAGMA table_info(users)")}:
+                self.db.execute("ALTER TABLE users ADD COLUMN github TEXT")
             # Older databases do not have these columns yet. Adding them keeps all old records.
             have = {c["name"] for c in self.db.execute("PRAGMA table_info(runs)")}
             for column, change in (("source", "ALTER TABLE runs ADD COLUMN source TEXT"), ("extra", "ALTER TABLE runs ADD COLUMN extra TEXT"),
@@ -72,9 +79,64 @@ class Manager:
         self.db.execute("UPDATE runs SET status='failed', result=? WHERE status='running' AND tries>=3",
                         (json.dumps({"error": "The Manager restarted 3 times during this run."}),))
         self.db.execute("UPDATE runs SET status='queued' WHERE status='running'")
+        self.self_approval_default = self_approval
         self.setup_code = None if self.has_users() else secrets.token_hex(6)
         if self.setup_code:
             print(f"FIRST START. Setup code for creating the admin account: {self.setup_code}", flush=True)
+
+    # ---- settings and backups --------------------------------------------------
+    def setting(self, key, default=None):
+        with self.lock:
+            row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def save_setting(self, key, value):
+        with self.lock:
+            self.db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
+
+    @property
+    def self_approval(self):
+        return self.setting("self_approval", self.self_approval_default)
+
+    def backup(self):
+        """A safe copy of the database while it is in use. Keeps the newest 14."""
+        name = f"guardian-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.db"
+        with self.lock:
+            copy = sqlite3.connect(self.backups / name)
+            with contextlib.closing(copy):
+                self.db.backup(copy)
+        for old in self.backup_list()[14:]:
+            (self.backups / old["name"]).unlink(missing_ok=True)
+        return name
+
+    def backup_list(self):
+        files = sorted(self.backups.glob("guardian-*.db"), reverse=True)
+        return [{"name": f.name, "size": f.stat().st_size, "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.strptime(f.stem[9:], "%Y%m%d-%H%M%S"))} for f in files]
+
+    def restore(self, folder, name):
+        """Go back to a backup: set GUARDIAN_RESTORE to its file name and restart. Happens once per name. The old database is kept."""
+        if not name:
+            return
+        source, done = self.backups / pathlib.Path(name).name, folder / f"restored-{pathlib.Path(name).name}"
+        if done.exists():
+            return
+        if not source.is_file():
+            sys.exit(f"GUARDIAN_RESTORE: there is no backup called {name}.")
+        if (folder / "guardian.db").exists():
+            shutil.copy2(folder / "guardian.db", folder / f"before-restore-{int(time.time())}.db")
+        shutil.copy2(source, folder / "guardian.db")
+        done.touch()
+        print(f"Restored the backup {name}", flush=True)
+
+    def backup_forever(self):
+        while True:
+            try:
+                newest = self.backup_list()[:1]
+                if not newest or time.time() - (self.backups / newest[0]["name"]).stat().st_mtime > 86400:
+                    self.log("manager", "made a backup", self.backup())
+            except (OSError, sqlite3.Error) as e:
+                print("Backup failed:", guardian.clean_error(e), flush=True)
+            time.sleep(600)
 
     # ---- records -------------------------------------------------------------
     def has_users(self):
@@ -110,8 +172,46 @@ class Manager:
         return d
 
     # ---- people --------------------------------------------------------------
-    def add_user(self, name, password, role):
-        name = str(name or "").strip().lower()
+    @staticmethod
+    def clean_github(value):
+        value = str(value or "").strip().lstrip("@")
+        if value and not re.fullmatch(r"[A-Za-z0-9-]{1,39}", value):
+            raise Problem(400, "That GitHub name does not look right.")
+        return value
+
+    def change_person(self, admin, name, d):
+        """Admin: remove someone, change their role or GitHub name, or give them a new password."""
+        with self.lock:
+            row = self.db.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+            if not row:
+                raise Problem(404, "No such person.")
+            admins = self.db.execute("SELECT COUNT(*) c FROM users WHERE role='admin'").fetchone()["c"]
+            what = d.get("do")
+            if row["role"] == "admin" and admins == 1 and (what == "remove" or what == "role" and d.get("value") != "admin"):
+                raise Problem(409, "This is the only admin. Make someone else admin first.")
+            if what == "remove":
+                self.db.execute("DELETE FROM users WHERE name=?", (name,))
+                self.db.execute("DELETE FROM sessions WHERE name=?", (name,))
+            elif what == "role" and d.get("value") in ROLES:
+                self.db.execute("UPDATE users SET role=? WHERE name=?", (d["value"], name))
+            elif what == "github":
+                self.db.execute("UPDATE users SET github=? WHERE name=?", (self.clean_github(d.get("value")), name))
+            elif what == "password":
+                self.set_password(name, d.get("value"))
+            else:
+                raise Problem(400, "Nothing to change.")
+        self.log(admin, {"remove": "removed a person", "role": "changed a role", "github": "linked a GitHub name", "password": "reset a password"}[what],
+                 name + (f": {d.get('value')}" if what in ("role", "github") else ""))
+
+    def set_password(self, name, password):
+        if not isinstance(password, str) or not 10 <= len(password) <= 200:
+            raise Problem(400, "The password needs at least 10 characters.")
+        with self.lock:
+            self.db.execute("UPDATE users SET hash=? WHERE name=?", (hash_password(password), name))
+            self.db.execute("DELETE FROM sessions WHERE name=?", (name,))
+
+    def add_user(self, name, password, role, github=""):
+        github, name = self.clean_github(github), str(name or "").strip().lower()
         if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,39}", name):
             raise Problem(400, "The name needs 2 to 40 letters, numbers, dots or dashes.")
         if not isinstance(password, str) or not 10 <= len(password) <= 200:
@@ -121,7 +221,7 @@ class Manager:
         with self.lock:
             if self.db.execute("SELECT 1 FROM users WHERE name=?", (name,)).fetchone():
                 raise Problem(409, "That name is taken.")
-            self.db.execute("INSERT INTO users VALUES(?,?,?,?)", (name, hash_password(password), role, now()))
+            self.db.execute("INSERT INTO users(name,hash,role,created,github) VALUES(?,?,?,?,?)", (name, hash_password(password), role, now(), github))
         return name
 
     def slow_down(self, key, failed=None):
@@ -162,7 +262,7 @@ class Manager:
 
     def who(self, key):
         with self.lock:
-            row = self.db.execute("SELECT u.name, u.role FROM sessions s JOIN users u ON u.name=s.name WHERE s.id=? AND s.expires>?",
+            row = self.db.execute("SELECT u.name, u.role, u.github FROM sessions s JOIN users u ON u.name=s.name WHERE s.id=? AND s.expires>?",
                                   (sha(key or ""), time.time())).fetchone()
         return dict(row) if row else None
 
@@ -326,11 +426,14 @@ class Manager:
             with contextlib.redirect_stdout(io.StringIO()):
                 r = guardian.run_pipeline(files)
                 r.update(self.other_agents(files, extra))
+                r.update(self.step_agents(files, r))
                 brief = self.ask_manager(files, r, extra)
                 if brief.startswith("NEXT: REDO FIXER") and r["after"]:      # one more try, never a loop
                     guardian.audit("manager_redo", reason=brief[:300])
                     again = {**r, **guardian.run_pipeline(files, hint=brief)}
-                    r = again if len(again["after"]) <= len(r["after"]) else r
+                    if len(again["after"]) <= len(r["after"]):
+                        r = again
+                        r["stages"] = {**r["stages"], "findings": stages.check(r["fixed"])["findings"]}
                     brief = self.ask_manager(files, r, extra)
             r["brief"] = re.sub(r"^NEXT:.*\n?", "", brief).strip()
             r["audit"] = list(guardian.AUDIT)
@@ -351,12 +454,34 @@ class Manager:
         return out
 
     @staticmethod
+    def step_agents(files, r):
+        """Threat, Test, Image and Deploy. They work at the same time, and only give advice, so one failing does not stop the check."""
+        found, before = stages.check(r["fixed"]), stages.check(files)
+        lines = lambda stage: "\n".join(f"- [{f['severity']}] {f['file']} {f['rule']}: {f['message']}. {f['fix']}" for f in found["findings"] if f["stage"] == stage) or "None."
+        functions = [f"{n}: {', '.join(re.findall(r'^\s*(?:async\s+)?(?:def|function)\s+(\w+)', t, re.M)[:20]) or 'no named functions'}" for n, t in files.items() if re.search(r"\.(py|sh|bash)$", n)]
+        problems = "PROBLEMS FOUND BEFORE THE FIX:\n" + guardian.findings_text(r["before"][:60])
+        ask = {"threat": (guardian.THREAT, "THIS CHANGE:\n" + "\n".join(f"- {s['sign']} ({', '.join(s['files'])})" for s in before["surface"]) + "\n\n" + problems),
+               "test": (guardian.TEST, "FILES AND FUNCTIONS:\n" + "\n".join(functions[:40]) + "\n\n" + problems),
+               "image": (guardian.IMAGE, lines("image")), "deploy": (guardian.DEPLOY, lines("deploy"))}
+        needed = stages.wanted(files)
+        for name in set(stages.ADVISORS) - set(needed):
+            guardian.audit("agent_skipped", agent=name, reason="nothing for it in this change")
+        def one(name):
+            try:
+                return name, guardian.call_llm(name, *ask[name], max_tokens=1500)
+            except RuntimeError as e:
+                return name, f"This agent could not answer. {e}"
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            return {"stages": {**found, "surface": before["surface"], "say": dict(pool.map(one, needed))}}
+
+    @staticmethod
     def ask_manager(files, r, extra):
         return guardian.call_llm("manager", guardian.MANAGER,
             f"FILES: {', '.join(files)}\n\nFOUND:\n{guardian.findings_text(r['before'])}\n\nSTILL THERE AFTER THE FIX:\n"
             f"{guardian.findings_text(r['after'])}\n\nTRIAGE SAID:\n{r['triage']}\n\nREVIEWER SAID:\n{r['review']}\n\n"
             f"APPROVER SAID:\n{r['approver_said']}\n\nDEPENDENCY AGENT SAID:\n{r['deps_say'] or 'not needed'}\n\n"
-            f"SECRETS AGENT SAID:\n{r['secrets_say'] or 'not needed'}\n\nNOT CHECKED: {'; '.join(extra.get('notes') or []) or 'nothing'}", max_tokens=1500)
+            f"SECRETS AGENT SAID:\n{r['secrets_say'] or 'not needed'}\n\n"
+            f"IMAGE, DEPLOY AND TEST CHECKS:\n{chr(10).join('- [' + f['severity'] + '] ' + f['rule'] + ': ' + f['message'] for f in r['stages']['findings'][:30]) or 'nothing found'}\n\nNOT CHECKED: {'; '.join(extra.get('notes') or []) or 'nothing'}", max_tokens=1500)
 
     def work_forever(self):
         while True:
@@ -403,8 +528,24 @@ class Manager:
             out.append("The libraries could not be checked: " + deps["error"])
         if extra.get("secrets"):
             out.append(f"{len(extra['secrets'])} secret(s) in old commits. Each real one must be cancelled and replaced.")
+        out += [f"{f['file']}: {f['message']}." for f in (r.get("stages") or {}).get("findings", []) if f["severity"] == "HIGH"]
         out += extra.get("notes") or []
         return out + [a["text"] for a in run["watch"]["alarms"] if a["level"] == "HIGH"]
+
+    @staticmethod
+    def is_own(user, run):
+        author = (run["source"] or {}).get("author", "")
+        return run["submitter"] == user["name"] or bool(author) and author.lower() == (user.get("github") or "").lower()
+
+    def why_not_approve(self, user, run):
+        """In company mode nobody approves their own code, also not through a Pull Request."""
+        if self.self_approval:
+            return ""
+        if self.is_own(user, run):
+            return "You cannot approve your own code. Ask another approver."
+        if (run["source"] or {}).get("author") and not user.get("github"):
+            return "An admin must first link your GitHub name (People page), so we know this Pull Request is not yours."
+        return ""
 
     def decide(self, user, rid, approve, reason):
         reason = str(reason or "").strip()[:1000]
@@ -416,8 +557,8 @@ class Manager:
                 raise Problem(409, "This run is not waiting for a decision.")
             if not approve and len(reason) < 10:
                 raise Problem(400, "Write why you reject it (at least 10 characters), so the developer knows what to change.")
-            if approve and run["submitter"] == user["name"] and not self.self_approval:
-                raise Problem(403, "You cannot approve your own code. Ask another approver.")
+            if approve and self.why_not_approve(user, run):
+                raise Problem(403, self.why_not_approve(user, run))
             blockers = self.blockers(run)
             if approve and blockers:
                 if user["role"] != "admin":
@@ -426,7 +567,7 @@ class Manager:
                     raise Problem(400, "This has open problems. Write why you accept the risk (at least 10 characters).")
             changed = run["result"]["fixed"] != run["files"]
             human = {"approved": bool(approve), "by": user["name"], "when": now(), "reason": reason,
-                     "exception": bool(approve and blockers), "own_code": run["submitter"] == user["name"],
+                     "exception": bool(approve and blockers), "own_code": self.is_own(user, run),
                      "what": "the fixed version" if changed else "the code as it was sent",
                      "fingerprint": sha(json.dumps(run["result"]["fixed"], sort_keys=True))}
             self.db.execute("UPDATE runs SET status=?, human=? WHERE id=?",
@@ -458,7 +599,9 @@ class Manager:
                        deps=r.get("deps"), deps_say=r.get("deps_say", ""), secrets_say=r.get("secrets_say", ""), watch=run["watch"], changed=changed, diff=guardian.hide_secrets(guardian.diff_text(run["files"], r["fixed"])),
                        blockers=self.blockers(run) if run["watch"] else [])
         out["may_decide"] = (run["status"] == "waiting" and user["role"] != "developer")
-        out["may_approve"] = (out["may_decide"] and (self.self_approval or run["submitter"] != user["name"])
+        out["stages"] = r.get("stages")
+        out["why_not"] = self.why_not_approve(user, run) if out["may_decide"] else ""
+        out["may_approve"] = (out["may_decide"] and not out["why_not"]
                               and (not out.get("blockers") or user["role"] == "admin"))
         return out
 
@@ -467,7 +610,7 @@ class Manager:
         with self.lock:
             rows = self.db.execute("SELECT result, watch FROM runs WHERE result IS NOT NULL ORDER BY id DESC LIMIT 50").fetchall()
         stats = {n: {"name": n, "answers": 0, "skipped": 0, "failed": 0, "seconds": 0.0}
-                 for n in ("triage", "reviewer", "fixer", "approver", "dependency", "secrets", "manager")}
+                 for n in ("triage", "reviewer", "fixer", "approver", "dependency", "secrets", "threat", "test", "image", "deploy", "manager")}
         alarms = 0
         for row in rows:
             for e in json.loads(row["result"]).get("audit", []):
@@ -481,7 +624,94 @@ class Manager:
         for s in stats.values():
             s["seconds"] = round(s["seconds"] / s["answers"], 1) if s["answers"] else 0
         return {"agents": list(stats.values()), "watcher_alive": time.time() - self.watcher_seen < 240, "alarms": alarms,
-                "github_alive": self.github_alive(), "prs": len(self.pr_runs())}
+                "github_alive": self.github_alive(), "prs": len(self.pr_runs()),
+                "runtime_alive": time.time() - self.runtime_seen < 120}
+
+    # ---- the Runtime agent -----------------------------------------------------
+    def runtime_arrived(self, apps):
+        """Keep the newest picture of the cluster. New and solved alerts go into the log, so there is a history."""
+        clean = []
+        for a in apps[:500]:
+            alerts = [{"level": x["level"] if x.get("level") in ("HIGH", "MEDIUM", "LOW") else "HIGH", "rule": str(x["rule"])[:40], "text": str(x["text"])[:200]} for x in a["alerts"][:50]]
+            clean.append({"namespace": str(a["namespace"])[:80], "app": str(a["app"])[:120], "pods": int(a["pods"]), "ready": int(a["ready"]), "alerts": alerts})
+        keys = lambda apps: {f"{a['namespace']}/{a['app']} {x['rule']}" for a in apps for x in a["alerts"] if x["level"] == "HIGH"}
+        with self.lock:
+            old = keys((self.setting("runtime") or {}).get("apps", []))
+            self.save_setting("runtime", {"when": now(), "apps": clean})
+        for k in sorted(keys(clean) - old)[:20]:
+            self.log("runtime agent", "new alert", k)
+        for k in sorted(old - keys(clean))[:20]:
+            self.log("runtime agent", "alert is gone", k)
+
+    def explain_runtime(self, user):
+        """Ask the AI about the alerts, in the background."""
+        with self.lock:
+            if self.explaining:
+                return
+            self.explaining = True
+        def work():
+            try:
+                apps = (self.setting("runtime") or {}).get("apps", [])
+                lines = [f"- [{x['level']}] {a['app']} in {a['namespace']} ({a['ready']} of {a['pods']} pods ready): {x['text']}" for a in apps for x in a["alerts"]]
+                with AI_LOCK:
+                    guardian.DRY_RUN = not ai_ready()
+                    text = guardian.call_llm("runtime", guardian.RUNTIME, "ALERTS:\n" + ("\n".join(lines[:80]) or "None."), max_tokens=1500)
+            except Exception as e:
+                text = "The AI could not answer. " + guardian.clean_error(e)
+            finally:
+                self.explaining = False
+            self.save_setting("runtime_say", {"when": now(), "text": text})
+        self.log(user, "asked about the running apps")
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---- the home page ----------------------------------------------------------
+    def overview(self, user):
+        with self.lock:
+            rows = self.db.execute("SELECT id FROM runs WHERE (?='' OR submitter=?) ORDER BY id DESC LIMIT 200",
+                                   ((user["name"],) * 2 if user["role"] == "developer" else ("", ""))).fetchall()
+        runs = [self.run_row(r["id"]) for r in rows]
+        done = [r for r in runs if r["result"] and "before" in r["result"]]
+        rules = {}
+        for r in done[:50]:
+            for f in r["result"]["before"]:
+                k = rules.setdefault(f["rule"], {"rule": f["rule"], "message": f["message"], "count": 0})
+                k["count"] += 1
+        found, left = sum(len(r["result"]["before"]) for r in done), sum(len(r["result"]["after"]) for r in done)
+        apps = (self.setting("runtime") or {}).get("apps", [])
+        return {"waiting": sum(r["status"] == "waiting" for r in runs), "working": sum(r["status"] in ("fetching", "queued", "running", "watching") for r in runs),
+                "checks": len(runs), "found": found, "fixed": found - left, "steps": self.steps(done[0] if done else None, runs, apps, user),
+                "chart": [{"id": r["id"], "title": r["title"], "found": len(r["result"]["before"]), "left": len(r["result"]["after"]), "status": r["status"]} for r in done[:12]][::-1],
+                "rules": sorted(rules.values(), key=lambda k: -k["count"])[:6]}
+
+    def steps(self, last, runs, apps, user):
+        """The 8 steps of the pipeline: which agents guard each one, and what they saw in the newest check."""
+        r = last["result"] if last else None
+        left = lambda test: sum(bool(test(f["file"])) for f in r["after"]) if r else 0
+        seen = lambda test: bool(last) and any(map(test, last["files"]))
+        stage = lambda s: [f for f in ((r or {}).get("stages") or {}).get("findings", []) if f["stage"] == s]
+        docker = lambda n: guardian.DOCKERFILE.search(n)
+        infra = lambda n: re.search(r"\.(ya?ml|tf)$", n, re.I)
+        code = lambda n: not docker(n) and not infra(n) and not depcheck.is_dep_file(n)
+        deps = (r or {}).get("deps") or {}
+        prs = [x for x in runs if (x["source"] or {}).get("kind") == "pr"]
+        old = ((last or {}).get("extra") or {}).get("secrets") or []
+        serious = sum(x["level"] == "HIGH" for a in apps for x in a["alerts"])
+        def step(name, agents, active, open_, text_open, text_ok="Nothing open"):
+            return {"name": name, "agents": agents, "state": "open" if open_ else "ok" if active else "idle", "count": open_,
+                    "text": text_open if open_ else text_ok if active else "Not in the newest check"}
+        n = lambda count, word: f"{count} {word}" + ("" if count == 1 else "s")
+        advice = lambda s: n(len(stage(s)), "tip")
+        return [step("Plan", ["Threat"], bool(((r or {}).get("stages") or {}).get("surface")), 0, "", "Likely attacks listed"),
+                step("Code", ["Triage", "Reviewer", "Fixer", "Secrets"], seen(code) or bool(old), left(code) + len(old), n(left(code) + len(old), "open problem")),
+                step("Pull request", ["GitHub", "Approver"], bool(prs), sum(x["status"] == "waiting" for x in prs), n(sum(x["status"] == "waiting" for x in prs), "PR") + " waiting", "All decided")
+                | ({} if prs else {"text": "No Pull Request seen yet"}),
+                step("Build", ["Dependency"], seen(depcheck.is_dep_file), len(deps.get("findings", [])), n(len(deps.get("findings", [])), "risky library").replace("librarys", "libraries")),
+                step("Test", ["Test"], seen(lambda x: re.search(r"\.(py|sh|bash)$", x)), len(stage("test")), "No tests came with it"),
+                step("Package", ["Image"], seen(docker), left(docker) + len(stage("image")), n(left(docker) + len(stage("image")), "open problem")),
+                step("Deploy", ["Deploy"], seen(infra), left(infra) + len(stage("deploy")), n(left(infra), "open problem") if left(infra) else advice("deploy")),
+                (step("Run", ["Runtime"], bool(apps), serious, n(serious, "serious alert"), n(len(apps), "app") + " running")
+                 | ({} if apps else {"text": "The Runtime agent has not reported yet"})) if user["role"] != "developer" else
+                {"name": "Run", "agents": ["Runtime"], "state": "idle", "count": 0, "text": "Only approvers can see this"}]
 
     # ---- export ---------------------------------------------------------------
     def report(self, run):
@@ -505,6 +735,9 @@ class Manager:
         if (run["extra"] or {}).get("secrets"):
             out += table("Secrets in old commits", ("Kind", "File", "Commit", "Date", "Still in the code"),
                          [(s["kind"], s["file"], s["commit"], s["date"], "yes" if s["still_there"] else "no") for s in run["extra"]["secrets"]])
+        if r.get("stages"):
+            out += table("Image, deploy and test steps", ("Severity", "File", "Rule", "What is wrong", "Fix"),
+                         [(f["severity"], f["file"], f["rule"], f["message"], f["fix"]) for f in r["stages"]["findings"]])
         if run["watch"]:
             out += table("Watcher alarms", ("Level", "What it saw"), [(a["level"], a["text"]) for a in run["watch"]["alarms"]])
         out += ["", "## Manager's summary", "", r["brief"], "", "## Suggested fix", "", "~~~~~~diff", guardian.hide_secrets(guardian.diff_text(run["files"], r["fixed"])) or "No changes.", "~~~~~~"]
@@ -571,6 +804,12 @@ class Manager:
                 self.log("github agent", "told GitHub", f"run {m[2]}, {data['status']}")
                 return 200, {"ok": True}, None
             raise Problem(404, "Not found.")
+        if path == "/internal/runtime/report" and method == "POST":
+            if not self.runtime_door or not hmac.compare_digest(headers.get("Authorization", "").encode(), ("Bearer " + self.runtime_door).encode()):
+                raise Problem(401, "Not allowed.")
+            self.runtime_seen = time.time()
+            self.runtime_arrived(data["apps"])
+            return 200, {"ok": True}, None
         if path.startswith("/internal/"):
             if not self.token or not hmac.compare_digest(headers.get("Authorization", "").encode(), ("Bearer " + self.token).encode()):
                 raise Problem(401, "Not allowed.")
@@ -644,6 +883,37 @@ class Manager:
                 if not isinstance(data.get("approve"), bool):
                     raise Problem(400, "Say approve true or false.")
                 return 200, self.decide(user, run["id"], data["approve"], data.get("reason")), None
+        if (method, path) == ("GET", "/api/overview"):
+            return 200, self.overview(user), None
+        if (method, path) == ("POST", "/api/password"):
+            self.sign_in(user["name"], data.get("old"))                # also counts wrong tries
+            self.set_password(user["name"], data.get("new"))
+            self.log(user["name"], "changed their password")
+            return 200, {"ok": True}, cookie(self.new_session(user["name"]), SESSION_HOURS * 3600)
+        if path.startswith("/api/runtime"):
+            if user["role"] == "developer":
+                raise Problem(403, "Only approvers and admins can see the running apps.")
+            if (method, path) == ("POST", "/api/runtime/explain"):
+                self.explain_runtime(user["name"])
+            return 200, {**(self.setting("runtime") or {"when": None, "apps": []}), "alive": time.time() - self.runtime_seen < 120,
+                         "say": self.setting("runtime_say"), "explaining": self.explaining}, None
+        if path in ("/api/settings", "/api/backup"):
+            if user["role"] != "admin":
+                raise Problem(403, "Only an admin can do this.")
+            if (method, path) == ("POST", "/api/settings"):
+                if not isinstance(data.get("self_approval"), bool):
+                    raise Problem(400, "Say self_approval true or false.")
+                self.save_setting("self_approval", data["self_approval"])
+                self.log(user["name"], "changed a rule", "people " + ("may" if data["self_approval"] else "may NOT") + " approve their own code")
+            if (method, path) == ("POST", "/api/backup"):
+                self.log(user["name"], "made a backup", self.backup())
+            if (method, path) == ("GET", "/api/backup"):
+                newest = self.backup_list()[:1]
+                if not newest:
+                    raise Problem(404, "There is no backup yet.")
+                self.log(user["name"], "downloaded a backup", newest[0]["name"])
+                return 200, {"name": newest[0]["name"], "base64": base64.b64encode((self.backups / newest[0]["name"]).read_bytes()).decode()}, None
+            return 200, {"self_approval": self.self_approval, "backups": self.backup_list()}, None
         if (method, path) == ("GET", "/api/agents"):
             return 200, self.agents(), None
         if (method, path) == ("GET", "/api/events"):
@@ -652,14 +922,16 @@ class Manager:
             with self.lock:
                 rows = self.db.execute("SELECT time,who,action,detail FROM events ORDER BY id DESC LIMIT 200").fetchall()
             return 200, {"intact": self.log_is_intact(), "events": [dict(r) for r in rows]}, None
-        if path == "/api/users":
+        if path == "/api/users" or path.startswith("/api/users/"):
             if user["role"] != "admin":
                 raise Problem(403, "Only an admin can manage people.")
-            if method == "POST":
-                name = self.add_user(data.get("name"), data.get("password"), data.get("role"))
+            if method == "POST" and path != "/api/users":
+                self.change_person(user["name"], path.removeprefix("/api/users/"), data)
+            elif method == "POST":
+                name = self.add_user(data.get("name"), data.get("password"), data.get("role"), data.get("github"))
                 self.log(user["name"], "added a person", f"{name} ({data.get('role')})")
             with self.lock:
-                rows = self.db.execute("SELECT name,role,created FROM users ORDER BY name").fetchall()
+                rows = self.db.execute("SELECT name,role,created,github FROM users ORDER BY name").fetchall()
             return 200, {"users": [dict(r) for r in rows]}, None
         raise Problem(404, "Not found.")
 
@@ -678,11 +950,15 @@ def make_handler(answer, page=None):
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Cache-Control", "no-store")
             if cookie:
-                self.send_header("Set-Cookie", cookie)
+                self.send_header("Set-Cookie", cookie + ("; Secure" if self.server.tls else ""))
+            if self.server.tls:
+                self.send_header("Strict-Transport-Security", "max-age=31536000")
             self.end_headers()
             self.wfile.write(body)
 
         def go(self, method):
+            if self.server.https_only and self.path != "/healthz":
+                return self.send(403, b"HTTPS is on. Use the https address (port 443 of the service).", "text/plain")
             if method == "GET" and page and self.path.split("?")[0] == "/":
                 return self.send(200, page.read_bytes(), "text/html; charset=utf-8")
             try:
@@ -705,7 +981,19 @@ def make_handler(answer, page=None):
 def serve(handler, port, name):
     host = os.environ.get("HOST", "127.0.0.1")          # containers set HOST=0.0.0.0
     ThreadingHTTPServer.daemon_threads = False          # finish open requests before stopping
+    ThreadingHTTPServer.tls = ThreadingHTTPServer.https_only = False
     srv = ThreadingHTTPServer((host, port), handler)
+    cert, key = (pathlib.Path(os.environ.get("TLS_DIR", "/tls")) / n for n in ("tls.crt", "tls.key"))
+    safe = None
+    if name == "Guardian dashboard" and cert.is_file() and key.is_file():
+        # A certificate is there: people must use HTTPS. The plain port only answers the health check.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        safe = ThreadingHTTPServer((host, int(os.environ.get("TLS_PORT", "8443"))), handler)
+        safe.socket = context.wrap_socket(safe.socket, server_side=True, do_handshake_on_connect=False)
+        safe.tls = srv.https_only = True
+        threading.Thread(target=safe.serve_forever, daemon=True).start()
+        print("HTTPS is on", flush=True)
     # Kubernetes stops a pod with SIGTERM. Without this, it would wait and then kill us.
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown).start())
     print(f"{name} on http://localhost:{port}  (Ctrl+C to stop)", flush=True)
@@ -713,16 +1001,20 @@ def serve(handler, port, name):
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    if safe:
+        safe.shutdown()
+        safe.server_close()
     srv.server_close()
 
 def from_env():
     return Manager(os.environ.get("DATA_DIR", HERE / "_guardian_data"), os.environ.get("GUARDIAN_INTERNAL_TOKEN", ""),
                    os.environ.get("GUARDIAN_ALLOW_SELF_APPROVAL", "false").lower() == "true",
-                   os.environ.get("GUARDIAN_GITHUB_DOOR", ""))
+                   os.environ.get("GUARDIAN_GITHUB_DOOR", ""), os.environ.get("GUARDIAN_RUNTIME_DOOR", ""), os.environ.get("BACKUP_DIR"))
 
 if __name__ == "__main__":
     manager = from_env()
     if len(manager.token) < 20:
         sys.exit("GUARDIAN_INTERNAL_TOKEN is missing or too short. Create the guardian-internal Secret (see README).")
-    threading.Thread(target=manager.work_forever, daemon=True).start()
+    for job in (manager.work_forever, manager.backup_forever):
+        threading.Thread(target=job, daemon=True).start()
     serve(make_handler(manager.handle), int(os.environ.get("PORT", "8001")), "Manager")

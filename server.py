@@ -39,7 +39,7 @@ def all_in_one():
                     answer = watcher.report(run)
                 m.watched(run["id"], answer)
             time.sleep(1)
-    for job in (m.work_forever, watch):
+    for job in (m.work_forever, m.backup_forever, watch):
         threading.Thread(target=job, daemon=True).start()
     # The GitHub agent runs here too, if git is installed. It talks to the Manager without going over the network.
     if shutil.which("git"):

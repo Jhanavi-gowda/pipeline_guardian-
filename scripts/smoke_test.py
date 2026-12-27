@@ -22,7 +22,9 @@ def api(path, body=None):
 login = {"name": "smoke-admin", "password": "only-for-this-test"}
 if code == "--after-restart":
     api("login", login)
-    assert api("runs/1")["status"] == "approved", "the approval was lost"
+    # Look it up by name: the GitHub agent may have sent an open Pull Request first, so it is not always run 1.
+    mine = [r for r in api("runs")["runs"] if r["title"] == "Smoke test"]
+    assert mine and mine[0]["status"] == "approved", f"the approval was lost: {mine}"
     assert api("events")["intact"], "the log is broken"
     print("OK: people, decisions and log survived the restart")
     sys.exit()
@@ -37,7 +39,7 @@ def wait_for(run):
     assert r["status"] == "waiting", f"stuck at {r['status']}: {r.get('error')}"
     return r
 
-run = api("runs", {"files": api("sample"), "practice": True})["id"]
+run = api("runs", {"files": api("sample"), "practice": True, "title": "Smoke test"})["id"]
 r = wait_for(run)
 assert r["found"] == 23 and r["left"] == 0 and r["watch"]["alarms"] == [], (r["found"], r["left"], r["watch"])
 assert api(f"runs/{run}/decision", {"approve": True, "reason": "smoke test"})["approved"]
